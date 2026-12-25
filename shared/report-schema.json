@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MikeConversationReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict_global", "participants", "awards", "dynamiques_cachees", "verdict_final", "arc_chronologique", "themes_majeurs", "patterns_transversaux", "dynamique_relationnelle", "sous_entendus", "contradictions", "running_gags", "evolution", "faits_marquants", "questions_ouvertes", "meta"],
+  "properties": {
+    "verdict_global": { "type": "string" },
+    "participants": { "type": "array", "items": { "$ref": "#/$defs/participant" } },
+    "awards": { "type": "array", "items": { "$ref": "#/$defs/award" } },
+    "dynamiques_cachees": { "type": "string" },
+    "verdict_final": { "type": "string" },
+    "arc_chronologique": { "type": "array", "items": { "$ref": "#/$defs/arc" } },
+    "themes_majeurs": { "type": "array", "items": { "$ref": "#/$defs/theme" } },
+    "patterns_transversaux": { "type": "array", "items": { "$ref": "#/$defs/pattern" } },
+    "dynamique_relationnelle": { "type": "object" },
+    "sous_entendus": { "type": "array", "items": { "type": "object" } },
+    "contradictions": { "type": "array", "items": { "type": "object" } },
+    "running_gags": { "type": "array", "items": { "type": "object" } },
+    "evolution": { "type": "object" },
+    "faits_marquants": { "type": "array", "items": { "type": "object" } },
+    "questions_ouvertes": { "type": "array", "items": { "type": "string" } },
+    "preuves_clefs": { "type": "array", "items": { "$ref": "#/$defs/citation" } },
+    "meta": { "type": "object" },
+    "conversationStats": { "type": "object" }
+  },
+  "$defs": {
+    "citation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "auteur", "timestamp", "citation"],
+      "properties": {
+        "id": { "type": "integer" },
+        "auteur": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "citation": { "type": "string" },
+        "moment": { "type": "string" },
+        "type": { "type": "string" },
+        "pourquoi": { "type": "string" }
+      }
+    },
+    "participant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nom", "accord_genre", "titre", "role", "tics_de_langage", "note_sur_10", "justification_note", "preuves"],
+      "properties": {
+        "nom": { "type": "string" },
+        "accord_genre": { "type": "string", "enum": ["unspecified", "feminine", "masculine", "neutral"] },
+        "titre": { "type": "string" },
+        "role": { "type": "string" },
+        "style_communication": { "type": "string" },
+        "signature_linguistique": { "type": "string" },
+        "tics_de_langage": { "type": "array", "items": { "type": "string" } },
+        "ratio_initiateur_repondeur": { "type": "string" },
+        "moment_revelateur": { "type": "string" },
+        "evolution": { "type": "string" },
+        "sous_texte": { "type": "string" },
+        "forces": { "type": "array", "items": { "type": "string" } },
+        "angles_morts": { "type": "array", "items": { "type": "string" } },
+        "relations": { "type": "array", "items": { "type": "object" } },
+        "prediction_avis_groupe": { "type": "string" },
+        "preuves": { "type": "array", "items": { "$ref": "#/$defs/citation" } },
+        "note_sur_10": { "type": ["number", "null"], "minimum": 1, "maximum": 10 },
+        "justification_note": { "type": "string" }
+      }
+    },
+    "award": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["categorie", "gagnant"],
+      "properties": {
+        "categorie": { "type": "string" },
+        "gagnant": { "type": "string" },
+        "id": { "type": "integer" },
+        "preuve_id": { "type": "integer" },
+        "preuve": { "type": "string" },
+        "auteur": { "type": "string" },
+        "timestamp": { "type": "string" }
+      }
+    },
+    "arc": {
+      "type": "object",
+      "properties": {
+        "periode": { "type": "string" }, "dates": { "type": "string" },
+        "titre": { "type": "string" }, "description": { "type": "string" },
+        "preuves": { "type": "array" }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "properties": {
+        "theme": { "type": "string" }, "description": { "type": "string" },
+        "periodes": { "type": "string" }, "citations": { "type": "array" }
+      }
+    },
+    "pattern": {
+      "type": "object",
+      "properties": {
+        "pattern": { "type": "string" }, "participants": { "type": "array" },
+        "citations": { "type": "array" }, "interpretation": { "type": "string" }
+      }
+    }
+  },
+  "displaySections": [
+    "verdict_global", "dynamiques_cachees", "arc_chronologique", "dynamique_relationnelle",
+    "themes_majeurs", "patterns_transversaux", "sous_entendus", "contradictions",
+    "running_gags", "faits_marquants", "questions_ouvertes",
+    "participants", "awards", "verdict_final"
+  ]
+}

@@ -1,4 +1,4 @@
-const REPORT_SCHEMA = require('../../shared/report-schema.json');
+const REPORT_SCHEMA = require('../shared/report-schema.json');
 
 function isType(value, type) {
   if (Array.isArray(type)) return type.some(candidate => isType(value, candidate));
