@@ -53,6 +53,7 @@ const SYSTEM_PATTERNS = [
   /épinglé/i,
   /pinned/i
 ];
+const { classifyMessage, isExcludedFromParticipants } = require('./messageFilters');
 
 function isMediaPlaceholder(text) {
   const low = text.trim().toLowerCase();
@@ -144,23 +145,16 @@ function parseWhatsAppExport(content) {
 
   return messages.map((message, index) => ({
     ...message,
-    id: index + 1,
-    sourceType: classifyMessage(message.message)
-  }));
-}
-
-function classifyMessage(text) {
-  const value = String(text || '');
-  const low = value.toLowerCase();
-  const promotional = /https?:\/\/|www\.|dropship|gagner de l'argent en ligne|rejoignez moi|créé le site web|avec l'aide de websites/i.test(low);
-  const automated = /vous a envoyé un défi|vrai ou faux|quiz|cliquez maintenant|a rejoint le groupe|a quitté le groupe|messages.*chiffrés/i.test(low);
-  return promotional || automated ? 'non_personal' : 'conversation';
+    sourceType: classifyMessage(message.message, message.author)
+  })).filter(message => !isExcludedFromParticipants(message))
+    .map((message, index) => ({ ...message, id: index + 1 }));
 }
 
 /**
  * Extrait les statistiques de base de la conversation
  */
 function extractStats(messages) {
+  messages = messages.filter(message => !isExcludedFromParticipants(message));
   if (messages.length === 0) {
     return {
       totalMessages: 0,

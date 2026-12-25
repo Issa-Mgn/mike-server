@@ -9,6 +9,7 @@ const path = require('path');
 const { parseWhatsAppExport, extractStats } = require('./utils/whatsappParser');
 const LLMClient = require('./services/llmClient');
 const { runAnalysisPipeline } = require('./services/analysisPipeline');
+const { applyParticipantAliases } = require('./utils/participantAliases');
 
 // Client IA partagé entre toutes les requêtes : conserve la mémoire des clés
 // désactivées (402/401), des modèles indisponibles et des cooldowns de quota
@@ -482,6 +483,23 @@ app.post('/api/analyze', upload.single('conversation'), async (req, res) => {
   const viewerParticipant = typeof req.body?.viewerParticipant === 'string'
     ? req.body.viewerParticipant.replace(/\s+/g, ' ').trim().slice(0, 40)
     : '';
+  const participantGenders = {};
+  if (req.body?.participantGenders) {
+    try {
+      const parsedGenders = typeof req.body.participantGenders === 'string'
+        ? JSON.parse(req.body.participantGenders)
+        : req.body.participantGenders;
+      const allowed = new Set(['unspecified', 'feminine', 'masculine', 'neutral']);
+      if (parsedGenders && typeof parsedGenders === 'object' && !Array.isArray(parsedGenders)) {
+        for (const [name, gender] of Object.entries(parsedGenders).slice(0, 200)) {
+          const cleanName = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+          if (cleanName && allowed.has(gender)) participantGenders[cleanName] = gender;
+        }
+      }
+    } catch {
+      console.warn('⚠️ Champ participantGenders ignoré (JSON invalide)');
+    }
+  }
 
   // Correspondance anciens noms / pseudos → prénoms nettoyés (fusion de profils)
   const aliases = {};
@@ -529,6 +547,7 @@ app.post('/api/analyze', upload.single('conversation'), async (req, res) => {
   const requestChatTitle = chatTitle;
   const requestViewerParticipant = viewerParticipant;
   const requestAliases = { ...aliases };
+  const requestParticipantGenders = { ...participantGenders };
 
   // Retourner immédiatement l'ID au client
   res.json({
@@ -583,31 +602,24 @@ app.post('/api/analyze', upload.single('conversation'), async (req, res) => {
         }
 
         // Appliquer les prénoms nettoyés / fusions de profils choisis par l'utilisateur
-        const aliasCount = Object.keys(requestAliases).length;
-        if (aliasCount > 0) {
-          let renamedMessages = 0;
-          for (const msg of messages) {
-            const target = requestAliases[msg.author];
-            if (target) {
-              msg.author = target;
-              renamedMessages++;
-            }
-          }
-          console.log(`🏷️ Alias appliqués : ${renamedMessages}/${messages.length} messages renommés`);
-        }
+        const aliasResult = applyParticipantAliases(messages, requestAliases);
+        const renamedMessages = aliasResult.renamed;
+        if (renamedMessages) console.log(`🏷️ Profils fusionnés : ${renamedMessages}/${messages.length} messages rattachés au nom conservé`);
+        const mergedMessages = aliasResult.messages;
 
-        const stats = extractStats(messages);
+        const stats = extractStats(mergedMessages);
         console.log(`📊 Conversation parsée : ${stats.totalMessages} messages, ${stats.participantCount} participants`);
 
         // ── 3. Pipeline d'analyse complet (100 % des messages) ───────────────
         const llmClient = getSharedLLMClient();
         const { analysis, analytics } = await runAnalysisPipeline({
-          messages,
+          messages: mergedMessages,
           stats,
           llmClient,
           context: requestContext,
           chatTitle: requestChatTitle,
           viewerParticipant: requestViewerParticipant,
+          participantGenders: requestParticipantGenders,
           onProgress: (progress) => {
             const entry = analysisResults.get(analysisId);
             if (entry) {

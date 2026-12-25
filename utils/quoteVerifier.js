@@ -65,6 +65,28 @@ function verifyEvidenceList(items, corpus) {
   return { verified, rejected, total: items.length };
 }
 
+function verifyCitationRecord(record, messagesById) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  const id = Number(record.id ?? record.preuve_id);
+  if (!Number.isInteger(id)) return null;
+  const source = messagesById?.get(id);
+  if (!source || ['bot', 'system', 'non_personal'].includes(source.sourceType)) return null;
+  if (record.auteur && record.auteur !== source.author) return null;
+  const submitted = record.citation || record.preuve || record.quote;
+  if (submitted) {
+    const expected = normalizeForQuote(source.message);
+    const quote = normalizeForQuote(submitted);
+    if (!quote || !expected.includes(quote)) return null;
+  }
+  return {
+    ...record,
+    id,
+    auteur: source.author,
+    timestamp: source.timestamp,
+    citation: source.message
+  };
+}
+
 function countQuotedSegmentsVerified(text, corpus) {
   const str = String(text || '');
   const segments = [];
@@ -83,5 +105,6 @@ module.exports = {
   buildQuoteCorpus,
   verifyQuote,
   verifyEvidenceList,
+  verifyCitationRecord,
   countQuotedSegmentsVerified
 };

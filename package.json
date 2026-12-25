@@ -4,6 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "test": "node --test",
     "check": "node check-config.js",
     "create-test-zip": "node create-test-zip.js",
     "dev": "nodemon server.js",

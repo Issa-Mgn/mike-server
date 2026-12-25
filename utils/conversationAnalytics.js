@@ -12,6 +12,7 @@ const VOCAL_REGEX = /🎤|vocal|message vocal|\baudio\b/gi;
 const LAUGH_REGEX = /(h+a+|h+e+|hehe|hihi|lol|mdr+|ptdr+|lmao|😂|🤣|💀)/gi;
 const QUESTION_REGEX = /\?|\b(pourquoi|comment|quand|où|qui|qu'est|qu'est-ce|est-ce|combien)\b/i;
 const GREETINGS_REGEX = /bonjour|bonsoir|coucou|salut|bonne nuit|bjr|bsr|cc\b/i;
+const { isPersonalStyleMessage } = require('./messageFilters');
 
 const LEXICONS = {
   apologies: /\b(désolé|desole|désolée|desolee|pardon|excuse|excuses|m'excuse|mea culpa|navré|navrée|scuse)\b/gi,
@@ -37,7 +38,22 @@ const STOPWORDS = new Set([
   'comment', 'pourquoi', 'combien', 'quel', 'quelle', 'quels', 'quelles', 'cet', 'cette', 'ces', 'ton',
   "c'est", 'c’est', "j'ai", 'j’ai', "t'as", 't’as', "c'est", 'j’étais', 'j’etais', 'j’étais',
   'votre', 'notre', 'leurs', 'chaque', 'depuis', 'pendant', 'avant', 'après', 'apres', 'sans', 'sous',
-  'entre', 'vers', 'chez', 'par', 'pour', 'dans', 'hors', 'lors', 'alors', 'ainsi', 'puis', 'ensuite'
+  'entre', 'vers', 'chez', 'par', 'pour', 'dans', 'hors', 'lors', 'alors', 'ainsi', 'puis', 'ensuite',
+  'ça', 'ca', 'cela', 'ceci', 'celui', 'celle', 'ceux', 'celles', 'dont', 'lequel', 'laquelle', 'lesquels',
+  'lesquelles', 'quoi', 'quelque', 'quelques', 'aucun', 'aucune', 'aucuns', 'aucunes', 'chaque', 'plusieurs',
+  'certain', 'certains', 'certaine', 'certaines', 'mieux', 'moins', 'très', 'tres', 'assez', 'tellement',
+  'vachement', 'grave', 'franchement', 'genre', 'bref', 'vois', 'vois-tu', 'voici', 'voilà', 'hein', 'quoi',
+  'ouais', 'ouai', 'wesh', 'frère', 'frere', 'soeur', 'sœur', 'mec', 'gars', 'fille', 'fais', 'fait', 'font',
+  'faut', 'falloir', 'devrait', 'doit', 'doivent', 'peuvent', 'peut-être', 'peutetre', 'serait', 'seraient',
+  'étais', 'etais', 'étiez', 'etiez', 'étions', 'etions', 'étaient', 'etaient', 'avais', 'avait', 'avaient',
+  'aura', 'aurait', 'auront', 'sera', 'seront', 'serez', 'serais', 'serait', 'seraient', 'allait', 'allaient',
+  'viens', 'vient', 'viennent', 'venu', 'venue', 'venir', 'dis', 'dit', 'dire', 'dira', 'parle', 'parler',
+  'parlé', 'parle', 'vois', 'voir', 'vu', 'sais', 'sait', 'savent', 'savoir', 'connais', 'connait', 'connaît',
+  'prends', 'prend', 'prendre', 'donne', 'donner', 'mets', 'met', 'mettre', 'passe', 'passer', 'reste', 'rester',
+  'arrive', 'arriver', 'part', 'partir', 'attends', 'attend', 'attendre', 'demande', 'demander', 'répond', 'repond',
+  'répondre', 'repondre', 'aime', 'aimer', 'veux', 'veut', 'vouloir', 'peux', 'pouvoir', 'besoin', 'merci',
+  'salut', 'bonjour', 'bonsoir', 'coucou', 'bonne', 'nuit', 'matin', 'soir', 'aujourd', 'hier', 'demain', 'maintenant',
+  'encore', 'toujours', 'jamais', 'souvent', 'parfois', 'après', 'apres', 'puis', 'ensuite', 'pendant', 'depuis'
 ]);
 
 function parseTimestamp(ts) {
@@ -228,7 +244,7 @@ function computeConversationAnalytics(messages) {
     p.count++;
 
     const media = isMediaMessage(text);
-    const excluded = msg.sourceType === 'non_personal';
+    const excluded = !isPersonalStyleMessage(msg);
     const words = media ? [] : tokenize(text);
     if (!media && !excluded) {
       p.textCount++;
@@ -629,7 +645,7 @@ function computeConversationAnalytics(messages) {
 function buildParticipantEvidence(messages, author, maxQuotes = 60) {
   const candidates = [];
   messages.forEach((m, index) => {
-    if (m.author !== author || m.sourceType === 'non_personal') return;
+    if (m.author !== author || !isPersonalStyleMessage(m)) return;
     const text = String(m.message || '').trim();
     if (!text || isMediaMessage(text)) return;
     if (text.length < 3 || text.length > 220) return;
@@ -721,7 +737,7 @@ function buildAnalyticsDigest(analytics) {
   lines.push('');
   lines.push('PAR PARTICIPANT (calculé sur TOUS les messages) :');
   for (const p of Object.values(analytics.participants)) {
-    lines.push(`• ${p.author} : ${p.messages} msg (${p.sharePct}%), ${p.avgWords} mots/moy (médiane ${p.medianWords}), ${p.initiated} reprises de bloc (${p.initiatedPct}% des blocs), ${p.sessionStarts} relances après ≥6h de silence, répond en moy. ${p.avgResponseMin ?? '?'} min (médiane ${p.medianResponseMin ?? '?'}), ${p.fastReplies} réponses <5min, questions ${p.questionPct}%, « ! » ${p.exclamationPct}%, MAJ ${p.uppercasePct}%, rires ${p.laughs}, médias ${p.media} (${p.mediaPct}%), messages consécutifs (double-texte) ${p.doubleTexts} (${p.doubleTextPct}%), rafales max ${p.maxBurst}, derniers mots ${p.lastWords}, messages nocturnes ${p.nightMessages} (${p.nightPct}%), pic d'activité ${p.peakHour}`);
+    lines.push(`• ${p.author} : ${p.messages} msg (${p.sharePct}%), ${p.avgWords} mots/moy (médiane ${p.medianWords}), ${p.initiated} reprises de bloc (${p.initiatedPct}% des blocs), ${p.sessionStarts} relances après ≥6h de silence, répond en médiane ${p.medianResponseMin ?? '?'} min, ${p.fastReplies} réponses <5min, questions ${p.questionPct}%, « ! » ${p.exclamationPct}%, MAJ ${p.uppercasePct}%, rires ${p.laughs}, médias ${p.media} (${p.mediaPct}%), messages consécutifs (double-texte) ${p.doubleTexts} (${p.doubleTextPct}%), rafales max ${p.maxBurst}, derniers mots ${p.lastWords}, messages nocturnes ${p.nightMessages} (${p.nightPct}%), pic d'activité ${p.peakHour}`);
     if (p.emojis.length) lines.push(`  Emojis favoris : ${p.emojis.map(e => `${e.emoji}×${e.count}`).join(' ')}`);
     if (p.topExpressions.length) lines.push(`  Expressions récurrentes : ${p.topExpressions.slice(0, 7).map(e => `« ${e.expr} »×${e.count}`).join(', ')}`);
     if (p.signatureExpressions.length) lines.push(`  Signatures linguistiques : ${p.signatureExpressions.slice(0, 5).map(e => `« ${e.expr} »×${e.count} (${Math.round(e.dominance * 100)}% à lui/elle)`).join(', ')}`);

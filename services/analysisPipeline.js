@@ -18,7 +18,10 @@ const {
   buildParticipantEvidence
 } = require('../utils/conversationAnalytics');
 const { buildChunks } = require('../utils/chunking');
-const { buildQuoteCorpus, verifyEvidenceList, normalizeForQuote } = require('../utils/quoteVerifier');
+const { buildQuoteCorpus, verifyEvidenceList, normalizeForQuote, verifyCitationRecord } = require('../utils/quoteVerifier');
+const { extractConversationScenes } = require('../utils/sceneExtractor');
+const { validateReport } = require('../utils/reportSchema');
+const { isExcludedFromParticipants } = require('../utils/messageFilters');
 const { parseJsonLoose } = require('../utils/jsonParser');
 const {
   buildMapPrompt,
@@ -26,6 +29,7 @@ const {
   buildGlobalSynthesisPrompt,
   buildParticipantPrompt,
   buildAwardsPrompt,
+  buildNarrativePrompt,
   compactDossier,
   truncate
 } = require('../prompts/analysisPrompts');
@@ -151,8 +155,8 @@ function bindEvidence(item, messagesById, key = '') {
     const target = normalizeForQuote(item);
     const matches = [...messagesById.entries()].filter(([, source]) => target.length >= 8 && normalizeForQuote(source.message).includes(target));
     if (matches.length !== 1) return null;
-    const [id, source] = matches[0];
-    return { id, citation: source.message, auteur: source.author, timestamp: source.timestamp };
+    const [id] = matches[0];
+    return verifyCitationRecord({ id, citation: item }, messagesById);
   }
   if (!item || typeof item !== 'object' || Array.isArray(item)) {
     return Array.isArray(item) ? item.map(value => bindEvidence(value, messagesById, key)).filter(Boolean) : item;
@@ -161,15 +165,13 @@ function bindEvidence(item, messagesById, key = '') {
     const target = normalizeForQuote(item.citation);
     const matches = [...messagesById.entries()].filter(([, source]) => target.length >= 8 && normalizeForQuote(source.message).includes(target));
     if (matches.length !== 1) return null;
-    const [id, source] = matches[0];
-    if (source.sourceType === 'non_personal') return null;
-    return { ...item, id, citation: source.message, auteur: source.author, timestamp: source.timestamp };
+    const [id] = matches[0];
+    return verifyCitationRecord({ ...item, id }, messagesById);
   }
   const id = Number(item.id);
   const source = Number.isInteger(id) ? messagesById.get(id) : null;
   if (source && ('id' in item || 'citation' in item || 'auteur' in item || 'timestamp' in item)) {
-    if (source.sourceType === 'non_personal') return null;
-    return { ...item, id, citation: source.message, auteur: source.author, timestamp: source.timestamp };
+    return verifyCitationRecord(item, messagesById);
   }
   if ('id' in item && !source) return null;
   return Object.fromEntries(Object.entries(item).map(([childKey, value]) => [childKey, bindEvidence(value, messagesById, childKey)]).filter(([, value]) => value !== null));
@@ -180,10 +182,82 @@ function capEvidenceReuse(value, seen = new Map()) {
   if (!value || typeof value !== 'object') return value;
   if (Number.isInteger(value.id) && typeof value.citation === 'string') {
     const uses = seen.get(value.id) || 0;
-    if (uses >= 2) return null;
+    if (uses >= 1) return null;
     seen.set(value.id, uses + 1);
   }
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, capEvidenceReuse(item, seen)]).filter(([, item]) => item !== null));
+}
+
+function wordsIn(value) {
+  return normalizeForQuote(value).split(/\s+/).filter(Boolean).length;
+}
+
+function compactExactExcerpt(sourceText, maxWords) {
+  const words = String(sourceText || '').trim().split(/\s+/).filter(Boolean);
+  return words.slice(0, Math.min(words.length, maxWords)).join(' ').slice(0, 120).trim();
+}
+
+function stripInlineQuotes(value) {
+  return String(value || '')
+    .replace(/«[^»]*»|“[^”]*”|"[^"]*"/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), parentComment = '') {
+  if (Array.isArray(value)) {
+    return value.map(item => enforceCommentedEvidence(item, messagesById, seenIds, parentComment)).filter(item => item !== null);
+  }
+  if (typeof value === 'string') return stripInlineQuotes(value);
+  if (!value || typeof value !== 'object') return value;
+
+  const ownComment = ['pourquoi', 'commentaire', 'interpretation', 'observation', 'description', 'fait', 'contradiction', 'gag', 'origine', 'evolution', 'role', 'gagnant']
+    .map(key => value[key]).filter(item => typeof item === 'string' && item.trim()).join(' ');
+  const comment = ownComment || parentComment;
+  const evidenceId = Number(value.id);
+  const hasQuote = Number.isInteger(evidenceId) && (
+    typeof value.citation === 'string' || typeof value.preuve === 'string' || typeof value.quote === 'string' ||
+    messagesById?.has(evidenceId)
+  );
+  if (hasQuote) {
+    const verified = verifyCitationRecord(value, messagesById);
+    if (!verified || seenIds.has(verified.id)) return null;
+    const availableWords = wordsIn(comment);
+    const allowedWords = Math.floor(availableWords / 4);
+    if (allowedWords < 2) return null;
+    const excerpt = compactExactExcerpt(verified.citation, allowedWords);
+    if (!excerpt || excerpt.length > 120) return null;
+    const quoteKey = `quote:${normalizeForQuote(excerpt)}`;
+    if (seenIds.has(quoteKey)) return null;
+    seenIds.add(verified.id);
+    seenIds.add(quoteKey);
+    return {
+      ...value,
+      id: verified.id,
+      auteur: verified.auteur,
+      timestamp: verified.timestamp,
+      ...(value.categorie ? {} : { pourquoi: normalizeString(value.pourquoi || value.commentaire || comment) }),
+      ...(typeof value.citation === 'string' ? { citation: excerpt } : {}),
+      ...(typeof value.preuve === 'string' ? { preuve: excerpt } : {}),
+      ...(typeof value.quote === 'string' ? { quote: excerpt } : {}),
+      ...(!['citation', 'preuve', 'quote'].some(key => typeof value[key] === 'string') ? { citation: excerpt } : {})
+    };
+  }
+
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (['citations', 'preuves'].includes(key) && Array.isArray(child)) {
+      const maxForBlock = key === 'preuves' && value.nom ? 3 : 1;
+      out[key] = child.slice(0, maxForBlock)
+        .map(item => enforceCommentedEvidence(item, messagesById, seenIds, comment))
+        .filter(item => item !== null);
+    } else if (key === 'preuves_clefs') {
+      continue;
+    } else {
+      out[key] = enforceCommentedEvidence(child, messagesById, seenIds, comment);
+    }
+  }
+  return out;
 }
 
 function bindMapEvidence(dossier, chunk, messagesById) {
@@ -194,8 +268,8 @@ function bindMapEvidence(dossier, chunk, messagesById) {
       const id = Number(item.id);
       if (!allowed.has(id) || !messagesById.has(id)) return null;
       const source = messagesById.get(id);
-      if (source.sourceType === 'non_personal') return null;
-      return { ...item, id, auteur: source.author, timestamp: source.timestamp, citation: source.message };
+      if (item.auteur && item.auteur !== source.author) return null;
+      return verifyCitationRecord(item, messagesById);
     }).filter(Boolean);
   }
   return dossier;
@@ -427,7 +501,7 @@ function buildDeterministicRelationship(analytics) {
     disponibilite: {
       items: people.map(p => ({
         nom: p.author,
-        moyenneMin: p.avgResponseMin,
+        moyenneMin: p.medianResponseMin,
         medianeMin: p.medianResponseMin,
         rapides: p.fastReplies,
         rapidesPct: p.fastReplyPct
@@ -437,7 +511,7 @@ function buildDeterministicRelationship(analytics) {
   return {
     equilibre: people.map(p => `${p.author} : ${p.messages} messages (${p.sharePct} %)`).join(' · '),
     initiative: people.map(p => `${p.author} : ${p.initiated} blocs initiés (${p.initiatedPct} %)`).join(' · '),
-    disponibilite_et_reponse: people.map(p => `${p.author} : ${p.avgResponseMin === null ? 'temps moyen indisponible' : `${p.avgResponseMin} min de réponse moyenne`} ; ${p.fastReplies} réponses en moins de 5 min`).join(' · '),
+    disponibilite_et_reponse: people.map(p => `${p.author} : ${p.medianResponseMin === null ? 'temps médian indisponible' : `${p.medianResponseMin} min de réponse médiane`} ; ${p.fastReplies} réponses en moins de 5 min`).join(' · '),
     graphiques
   };
 }
@@ -461,19 +535,24 @@ function limitGlobalSections(dossier) {
   dossier.running_gags = dedupeByLabel(dossier.running_gags, 'gag').slice(0, 2);
   dossier.faits_marquants = ensureArray(dossier.faits_marquants).slice(0, 3);
   dossier.preuves_clefs = ensureArray(dossier.preuves_clefs).slice(0, 8);
+  for (const theme of dossier.themes_majeurs) theme.citations = ensureArray(theme.citations).slice(0, 1);
+  for (const pattern of dossier.patterns_transversaux) pattern.citations = ensureArray(pattern.citations).slice(0, 1);
+  for (const gag of dossier.running_gags) gag.citations = ensureArray(gag.citations).slice(0, 1);
+  for (const contradiction of dossier.contradictions) contradiction.preuves = ensureArray(contradiction.preuves).slice(0, 1);
   return dossier;
 }
 
-function buildParticipantFallback(pStat, globalDossier) {
+function buildParticipantFallback(pStat, globalDossier, gender = 'unspecified') {
   const role = globalDossier?.roles?.[pStat.author] || '';
   return {
     nom: pStat.author,
+    accord_genre: gender,
     titre: 'Figure du dossier',
     role: role || `${pStat.author} représente ${pStat.sharePct}% des messages avec ${pStat.avgWords} mots par message en moyenne.`,
     style_communication: `${pStat.avgWords} mots/message en moyenne, pic d'activité à ${pStat.peakHour}, ${pStat.mediaPct}% de médias, ${pStat.nightPct}% de messages nocturnes.`,
     signature_linguistique: '',
-    tics_de_langage: pStat.topExpressions.slice(0, 6).map(e => `« ${e.expr} » (${e.count} fois) — tic récurrent`),
-    ratio_initiateur_repondeur: `${pStat.initiatedPct}% des reprises de bloc, réponse moyenne ${pStat.avgResponseMin ?? '?'} min`,
+    tics_de_langage: pStat.topExpressions.slice(0, 3).map(e => `${e.expr} revient ${e.count} fois`),
+    ratio_initiateur_repondeur: `${pStat.initiatedPct}% des reprises de bloc, réponse médiane ${pStat.medianResponseMin ?? '?'} min`,
     moment_revelateur: '',
     evolution: globalDossier?.evolution?.[pStat.author] || '',
     sous_texte: '',
@@ -482,12 +561,12 @@ function buildParticipantFallback(pStat, globalDossier) {
     relations: [],
     prediction_avis_groupe: '',
     preuves: [],
-    note_sur_10: 5,
+    note_sur_10: null,
     justification_note: ''
   };
 }
 
-function normalizeParticipantProfile(raw, author, corpus, messages) {
+function normalizeParticipantProfile(raw, author, corpus, messages, gender = 'unspecified') {
   const obj = (raw && typeof raw === 'object') ? raw : {};
   const tics = ensureArray(obj.tics_de_langage).map(t => {
     if (typeof t === 'string') return t;
@@ -509,17 +588,19 @@ function normalizeParticipantProfile(raw, author, corpus, messages) {
     if (matches.length !== 1) return [];
     const source = matches[0];
     return [{ id: source.id, citation: source.message, timestamp: source.timestamp, auteur: source.author, pourquoi: proof.pourquoi }];
-  }).slice(0, 5);
-  const note = 5;
+  }).slice(0, 3);
+  const rawScore = Number(obj.note_sur_10);
+  const note = Number.isFinite(rawScore) && rawScore >= 1 && rawScore <= 10 ? rawScore : null;
   return {
     nom: author,
+    accord_genre: gender,
     titre: normalizeString(obj.titre || 'Figure du dossier'),
     role: normalizeString(obj.role || ''),
     style_communication: normalizeString(obj.style_communication || ''),
-    signature_linguistique: '',
-    tics_de_langage: tics.slice(0, 8),
+    signature_linguistique: normalizeString(obj.signature_linguistique || ''),
+    tics_de_langage: tics.slice(0, 3),
     ratio_initiateur_repondeur: '',
-    moment_revelateur: verified[0] ? `Preuve #${verified[0].id} — ${verified[0].timestamp}` : 'Preuves insuffisantes.',
+    moment_revelateur: normalizeString(obj.moment_revelateur || ''),
     evolution: normalizeString(obj.evolution || ''),
     sous_texte: normalizeString(obj.sous_texte || ''),
     forces: ensureArray(obj.forces).map(normalizeString).filter(Boolean),
@@ -531,7 +612,7 @@ function normalizeParticipantProfile(raw, author, corpus, messages) {
     prediction_avis_groupe: '',
     preuves: verified,
     note_sur_10: note,
-    justification_note: ''
+    justification_note: normalizeString(obj.justification_note || '')
   };
 }
 
@@ -539,7 +620,7 @@ function normalizeAwards(raw, messagesById) {
   const arr = Array.isArray(raw) ? raw : ensureArray(raw?.awards);
   const usedProofs = new Set();
   return arr.map(a => {
-    if (typeof a === 'string') return { categorie: 'Award', gagnant: a, preuve: '' };
+    if (typeof a === 'string') return null;
     if (!a || typeof a !== 'object') return null;
     const id = Number(a.preuve_id ?? a.id);
     const source = Number.isInteger(id) ? messagesById?.get(id) : null;
@@ -568,14 +649,40 @@ function normalizeNarrative(raw, globalDossier) {
 }
 
 function buildFallbackNarrative(globalDossier) {
-  const arcText = (globalDossier.arc_chronologique || [])
-    .map(a => `${a.periode || ''} — ${a.titre || ''} : ${a.description || ''}`)
-    .join('\n\n');
   return {
     verdict_global: globalDossier.verdict_global || 'Une conversation riche en rebondissements, lue du début à la fin.',
-    dynamiques_cachees: arcText.trim(),
+    dynamiques_cachees: '',
     verdict_final: globalDossier.verdict_global || 'Le dossier est complet.'
   };
+}
+
+function buildCoverageAwareVerdicts(globalDossier, analytics, { mapFailures = 0, chunkCount = 0 } = {}) {
+  const participants = Object.values(analytics.participants || {});
+  const names = participants.map(p => p.author).filter(Boolean);
+  const coverage = mapFailures > 0
+    ? `À partir des tranches exploitables (${chunkCount - mapFailures}/${chunkCount}), `
+    : 'À la lecture de la conversation, ';
+  const distribution = participants
+    .slice()
+    .sort((a, b) => (b.sharePct || 0) - (a.sharePct || 0))
+    .slice(0, 2)
+    .map(p => `${p.author} porte ${p.sharePct}% des messages`)
+    .join(' tandis que ');
+  const fallbackGlobal = `${coverage}${names.length ? `l’échange entre ${names.join(', ')} ` : 'les participants '}s’étend sur ${analytics.durationMonths} mois${distribution ? ` ; ${distribution}` : ''}.`;
+  const rawVerdictGlobal = normalizeString(globalDossier.verdict_global) || fallbackGlobal;
+  const verdictGlobal = mapFailures > 0
+    ? `Analyse partielle (${chunkCount - mapFailures}/${chunkCount} tranches exploitables) : ${rawVerdictGlobal}`
+    : rawVerdictGlobal;
+  const strongestPattern = (globalDossier.patterns_transversaux || []).find(p => p?.interpretation || p?.pattern);
+  const openQuestion = (globalDossier.questions_ouvertes || []).find(Boolean);
+  const ending = strongestPattern?.interpretation || strongestPattern?.pattern || openQuestion;
+  const verdictFinal = mapFailures > 0
+    ? `Verdict provisoire : ${ending ? normalizeString(ending) : 'les éléments disponibles ne suffisent pas à trancher la dynamique avec certitude.'} ${mapFailures} tranche(s) n’ont pas pu être analysées, donc cette lecture reste partielle.`
+    : (ending
+      ? `Verdict final : ${normalizeString(ending)}`
+      : `Verdict final : ${verdictGlobal}`);
+
+  return { verdict_global: verdictGlobal, verdict_final: verdictFinal };
 }
 
 function awardKey(a) {
@@ -586,22 +693,28 @@ function awardKey(a) {
 function supplementAwards(awards) {
   const out = [];
   const seen = new Set();
-  const add = (categorie, gagnant, preuve) => {
+  const add = (categorie, gagnant, item) => {
     const cat = String(categorie || '').trim();
     const win = String(gagnant || '').trim();
     if (!cat || !win) return;
     const award = {
       categorie: cat.slice(0, 90),
       gagnant: win.slice(0, 180),
-      preuve: String(preuve || '').trim().slice(0, 200)
+      preuve: String(item?.preuve || '').trim().slice(0, 120),
+      auteur: String(item?.auteur || ''),
+      timestamp: String(item?.timestamp || '')
     };
+    if (Number.isInteger(item?.id)) {
+      award.id = item.id;
+      award.preuve_id = item.id;
+    }
     const key = awardKey(award);
     if (seen.has(key)) return;
     seen.add(key);
     out.push(award);
   };
 
-  for (const a of awards || []) add(a.categorie, a.gagnant, a.preuve);
+  for (const a of awards || []) add(a.categorie, a.gagnant, a);
 
   /* Do not pad the report with repeated or weak awards. */
   return out.slice(0, 4);
@@ -638,7 +751,10 @@ const CHAT_CONTEXT_LABELS = {
   other: 'Autre (colocataires, voisins, tout le reste…)'
 };
 
-async function runAnalysisPipeline({ messages, stats, llmClient, context = null, chatTitle = '', viewerParticipant = '', onProgress = () => {} }) {
+async function runAnalysisPipeline({ messages, stats, llmClient, context = null, chatTitle = '', viewerParticipant = '', participantGenders = {}, onProgress = () => {} }) {
+  messages = (messages || []).filter(message => !isExcludedFromParticipants(message));
+  const validGenders = new Set(['unspecified', 'feminine', 'masculine', 'neutral']);
+  const genderFor = author => validGenders.has(participantGenders?.[author]) ? participantGenders[author] : 'unspecified';
   const contextParts = [];
   if (context && CHAT_CONTEXT_LABELS[context]) {
     contextParts.push(`Type de conversation indiqué par l'utilisateur : ${CHAT_CONTEXT_LABELS[context]}.`);
@@ -665,6 +781,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   const analyticsBrief = buildCompactAnalyticsBrief(analytics);
   const corpus = buildQuoteCorpus(messages);
   const messagesById = new Map(messages.map((message, index) => [message.id ?? index + 1, message]));
+  const scenes = extractConversationScenes(messages, { maxScenes: 10, windowSize: 9 });
   console.log(`📈 Analytics : ${analytics.totalMessages} messages, ${analytics.activeDays} jours actifs, ${analytics.sessionCount} sessions`);
 
   // ── 2. Chunking exhaustif ────────────────────────────────────────────────
@@ -775,7 +892,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     const rawGlobal = await callJsonWithRetry(
       'Synthèse globale',
       () => buildGlobalSynthesisPrompt(currentDossiers, contextHint,
-        analytics.timeline.map(month => `${month.period}: ${month.total} messages (${Object.entries(month.byParticipant).map(([name, count]) => `${name} ${count}`).join(', ')})`).join('\n')),
+        analytics.timeline.map(month => `${month.period}: ${month.total} messages (${Object.entries(month.byParticipant).map(([name, count]) => `${name} ${count}`).join(', ')})`).join('\n'), scenes),
       {
         llmClient,
         system: 'Tu es l’enquêteur-analyste principal d’une conversation complète. Réponds uniquement en JSON valide, sans markdown.',
@@ -793,6 +910,12 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   }
 
   globalDossier = limitGlobalSections(capEvidenceReuse(globalDossier));
+  if (!globalDossier.verdict_global) {
+    globalDossier.verdict_global = buildCoverageAwareVerdicts(globalDossier, analytics, {
+      mapFailures,
+      chunkCount: chunks.length
+    }).verdict_global;
+  }
   globalDossier.dynamique_relationnelle = buildDeterministicRelationship(analytics);
   const globalVerification = verifyEvidenceList(globalDossier.preuves_clefs, corpus);
   console.log(`🔎 Preuves clés vérifiées : ${globalVerification.verified.length}/${globalVerification.total}`);
@@ -817,34 +940,14 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   let participantFailures = 0;
   const otherRoles = globalDossier.roles || {};
 
-  // Les awards ne dépendent que du dossier global : on les lance en même
-  // temps que les portraits au lieu d'attendre la fin de tous les portraits.
-  const awardsPromise = callJsonWithRetry(
-    'Awards',
-    () => buildAwardsPrompt(globalDossier, contextHint),
-    {
-      llmClient,
-      system: 'Tu es "Mike", analyste comédien. Réponds uniquement en JSON valide, sans markdown.',
-      temperature: 0.8,
-      maxTokens: 2500,
-      validate: value => {
-        if (!value || typeof value !== 'object') throw new Error('Awards JSON invalide : objet attendu');
-        if (!Array.isArray(value)) value.awards = coerceArray(value.awards ?? value);
-      }
-    },
-    3
-  ).then(
-    raw => ({ raw }),
-    error => ({ error })
-  );
-
   await runPool(participantStatsList, concurrency, async (pStat, idx) => {
     const quotes = buildParticipantEvidence(messages, pStat.author, 50);
+    const gender = genderFor(pStat.author);
     let profile = null;
     try {
       const parsed = await callJsonWithRetry(
         `Portrait ${pStat.author}`,
-        () => buildParticipantPrompt(pStat, quotes, globalDossier, otherRoles, analyticsBrief, contextHint, pStat.author === viewerParticipant),
+        () => buildParticipantPrompt(pStat, quotes, globalDossier, otherRoles, analyticsBrief, contextHint, pStat.author === viewerParticipant, scenes, gender),
         {
           llmClient,
           system: 'Tu es "Mike", analyste comédien et rigoureux de conversations WhatsApp. Réponds uniquement en JSON valide, sans markdown.',
@@ -854,16 +957,23 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
             if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.role !== 'string') {
               throw new Error('Portrait JSON invalide : objet ou champ role manquant');
             }
+            if (pStat.messages >= 5 && value.note_sur_10 === null) {
+              throw new Error('Portrait JSON invalide : note attendue quand le participant a assez de messages');
+            }
+            if (value.note_sur_10 !== null && (!Number.isFinite(Number(value.note_sur_10)) || Number(value.note_sur_10) < 1 || Number(value.note_sur_10) > 10)) {
+              throw new Error('Portrait JSON invalide : note hors intervalle');
+            }
+            if (value.note_sur_10 !== null && (typeof value.justification_note !== 'string' || !value.justification_note.trim())) throw new Error('Portrait JSON invalide : justification de note absente');
           }
         },
         3
       );
-      profile = normalizeParticipantProfile(parsed, pStat.author, corpus, messages);
+      profile = normalizeParticipantProfile(parsed, pStat.author, corpus, messages, gender);
     } catch (error) {
       if (isFatalProviderError(error)) throw error;
       console.warn(`⚠️ Portrait de ${pStat.author} échoué : ${error.message} — fallback`);
       participantFailures++;
-      profile = buildParticipantFallback(pStat, globalDossier);
+      profile = buildParticipantFallback(pStat, globalDossier, gender);
     }
     participantProfiles[idx] = profile;
     participantsDone++;
@@ -872,9 +982,23 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     console.log(`   👤 Portrait de ${pStat.author} terminé (${profile.preuves.length} preuves vérifiées)`);
   });
 
-  // ── 7. Awards distinctifs ; pas de narration redondante ───────────────────
+  // ── 7. Awards, puis récit et verdict dans des appels distincts ────────────
   report('report', 87, 'Sélection des awards distinctifs…');
-  const awardsOutcome = await awardsPromise;
+  const awardsOutcome = await callJsonWithRetry(
+    'Awards',
+    () => buildAwardsPrompt(globalDossier, contextHint, scenes),
+    {
+      llmClient,
+      system: 'Tu es Mike : un pote observateur, drôle et précis. Réponds uniquement en JSON valide.',
+      temperature: 0.8,
+      maxTokens: 2500,
+      validate: value => {
+        if (!value || typeof value !== 'object') throw new Error('Awards JSON invalide : objet attendu');
+        if (!Array.isArray(value)) value.awards = coerceArray(value.awards ?? value);
+      }
+    },
+    3
+  ).then(raw => ({ raw }), error => ({ error }));
   let awardsResult = [];
   if (awardsOutcome.error) {
     if (isFatalProviderError(awardsOutcome.error)) throw awardsOutcome.error;
@@ -883,21 +1007,53 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     awardsResult = normalizeAwards(awardsOutcome.raw, messagesById);
   }
 
+  let narrative = buildFallbackNarrative(globalDossier);
+  try {
+    const narrativeRaw = await callJsonWithRetry(
+      'Récit et verdict',
+      () => buildNarrativePrompt(globalDossier, participantProfiles.map(profile => ({
+        nom: profile?.nom,
+        accord_genre: profile?.accord_genre,
+        role: profile?.role,
+        evolution: profile?.evolution,
+        forces: profile?.forces,
+        angles_morts: profile?.angles_morts
+      })), analyticsBrief, contextHint, scenes),
+      {
+        llmClient,
+        system: 'Tu es Mike, un pote observateur qui raconte ce qui se passe avec humour et des preuves. Réponds uniquement en JSON valide.',
+        temperature: 0.7,
+        maxTokens: 1500,
+        validate: value => {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Récit JSON invalide');
+          for (const field of ['verdict_global', 'dynamiques_cachees', 'verdict_final']) {
+            if (value[field] !== undefined && typeof value[field] !== 'string') throw new Error(`Récit JSON invalide : ${field}`);
+          }
+        }
+      },
+      3
+    );
+    narrative = normalizeNarrative(narrativeRaw, globalDossier);
+  } catch (error) {
+    if (isFatalProviderError(error)) throw error;
+    console.warn(`⚠️ Récit/verdict échoué : ${error.message} — repli sur la synthèse`);
+  }
+
   // ── 8. Assemblage + validation ───────────────────────────────────────────
   report('finalize', 96, 'Vérification et assemblage du rapport final…');
 
   // Garantir qu'aucun participant des stats ne manque
   let finalParticipants = participantStatsList.map((pStat, idx) => {
-    const profile = participantProfiles[idx] || buildParticipantFallback(pStat, globalDossier);
+    const profile = participantProfiles[idx] || buildParticipantFallback(pStat, globalDossier, genderFor(pStat.author));
     return {
       ...profile,
       nom: pStat.author,
-      signature_linguistique: '',
-      tics_de_langage: pStat.topExpressions.slice(0, 4).map(e => `« ${e.expr} » — ${e.count} occurrences`),
-      moment_revelateur: '',
+      accord_genre: genderFor(pStat.author),
+      tics_de_langage: ensureArray(profile.tics_de_langage).filter(Boolean).slice(0, 3),
+      preuves: ensureArray(profile.preuves).slice(0, 3),
       ratio_initiateur_repondeur:
-        `${pStat.initiatedPct}% des reprises de bloc (${pStat.initiated} blocs), réponse moyenne ${pStat.avgResponseMin ?? '?'} min`,
-      note_sur_10: Number.isFinite(profile.note_sur_10) ? profile.note_sur_10 : 5
+        `${pStat.initiatedPct}% des reprises de bloc (${pStat.initiated} blocs), réponse médiane ${pStat.medianResponseMin ?? '?'} min`,
+      note_sur_10: Number.isFinite(profile.note_sur_10) ? profile.note_sur_10 : null
     };
   });
 
@@ -907,15 +1063,19 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   finalParticipants = cappedSections.participants;
   awards = cappedSections.awards;
 
-  const analysis = {
-    verdict_global: globalDossier.verdict_global || '',
+  const verdicts = buildCoverageAwareVerdicts(globalDossier, analytics, {
+    mapFailures,
+    chunkCount: chunks.length
+  });
+  const analysisDraft = {
+    verdict_global: narrative.verdict_global || verdicts.verdict_global,
     participants: finalParticipants,
     awards,
-    dynamiques_cachees: '',
-    verdict_final: '',
+    dynamiques_cachees: narrative.dynamiques_cachees || '',
+    verdict_final: narrative.verdict_final || verdicts.verdict_final,
 
     // Champs enrichis (analyse profonde, affichables par le frontend)
-    arc_chronologique: globalDossier.arc_chronologique,
+    arc_chronologique: globalDossier.arc_chronologique.map(({ preuves, ...act }) => act),
     themes_majeurs: globalDossier.themes_majeurs,
     patterns_transversaux: globalDossier.patterns_transversaux,
     dynamique_relationnelle: globalDossier.dynamique_relationnelle,
@@ -924,7 +1084,6 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     running_gags: globalDossier.running_gags,
     evolution: globalDossier.evolution,
     faits_marquants: globalDossier.faits_marquants,
-    preuves_clefs: globalDossier.preuves_clefs,
     questions_ouvertes: globalDossier.questions_ouvertes,
 
     meta: {
@@ -948,6 +1107,12 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     }
   };
 
+  const analysis = enforceCommentedEvidence(analysisDraft, messagesById);
+  const reportValidation = validateReport(analysis);
+  if (!reportValidation.valid) {
+    throw new Error(`Rapport invalide : ${reportValidation.errors.slice(0, 5).join('; ')}`);
+  }
+
   if (!analysis.verdict_global && !analysis.participants.length) {
     throw new Error('Schéma de réponse invalide — aucun contenu utilisable');
   }
@@ -964,5 +1129,7 @@ module.exports = {
   normalizeAwards,
   normalizeNarrative,
   buildFallbackGlobalDossier,
-  buildParticipantFallback
+  buildParticipantFallback,
+  buildCoverageAwareVerdicts,
+  enforceCommentedEvidence
 };
