@@ -1,18 +1,42 @@
 const { get_encoding } = require('tiktoken');
 
+// Encodeur chargé une seule fois (get_encoding est coûteux à chaque appel)
+let cachedEncoding = null;
+
+function getSharedEncoding() {
+  if (cachedEncoding) return cachedEncoding;
+  try {
+    cachedEncoding = get_encoding('cl100k_base');
+  } catch {
+    cachedEncoding = null;
+  }
+  return cachedEncoding;
+}
+
 // Approximation du nombre de tokens pour un texte donné
 // Utilise l'encodeur cl100k_base (compatible GPT-4, approximation pour autres modèles)
 function countTokens(text) {
+  const str = String(text ?? '');
+  if (!str) return 0;
+  const encoding = getSharedEncoding();
+  if (!encoding) return Math.ceil(str.length / 4);
   try {
-    const encoding = get_encoding('cl100k_base');
-    const tokens = encoding.encode(text);
-    const count = tokens.length;
-    encoding.free();
-    return count;
+    return encoding.encode(str).length;
   } catch (error) {
     // Fallback: approximation grossière (1 token ≈ 4 caractères)
-    return Math.ceil(text.length / 4);
+    return Math.ceil(str.length / 4);
   }
+}
+
+function sampleMessages(messages, maxCount) {
+  if (maxCount <= 0 || messages.length === 0) return [];
+  if (messages.length <= maxCount) return messages;
+  if (maxCount === 1) return [messages[messages.length - 1]];
+
+  const lastIndex = messages.length - 1;
+  return Array.from({ length: maxCount }, (_, index) =>
+    messages[Math.round(index * lastIndex / (maxCount - 1))]
+  );
 }
 
 /**
@@ -57,5 +81,6 @@ function chunkMessages(messages, maxTokens = 30000) {
 
 module.exports = {
   countTokens,
+  sampleMessages,
   chunkMessages
 };
