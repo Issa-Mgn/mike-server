@@ -59,7 +59,7 @@ Les mêmes conventions s'appliquent à `MISTRAL_*`, `HUGGINGFACE_*` / `HF_*`, `N
 - Clés invalides (401/402/403) désactivées automatiquement pour la session, modèles introuvables remplacés par un modèle de secours.
 - Timeout par requête et mode JSON assoupli si un fournisseur refuse `response_format`.
 
-Variables utiles : `LLM_PROVIDER` (fournisseur préféré), `LLM_PROVIDER_ORDER`, `GROQ_MODEL`, `MISTRAL_MODEL`, `HUGGINGFACE_MODEL`, `OPENROUTER_MODEL`, `NVIDIA_MODEL`, `MAP_CHUNK_TOKENS` (défaut 3400), `MAP_CONCURRENCY`, `LLM_TIMEOUT_MS`, `LLM_MAX_WAIT_MS`.
+Variables utiles : `LLM_PROVIDER` (fournisseur préféré), `LLM_PROVIDER_ORDER`, `GROQ_MODEL`, `MISTRAL_MODEL`, `HUGGINGFACE_MODEL`, `OPENROUTER_MODEL`, `NVIDIA_MODEL`, `MAP_CHUNK_TOKENS` (défaut 3400), `MAP_CONCURRENCY`, `LLM_TIMEOUT_MS`, `LLM_MAX_WAIT_MS` (attente totale par appel : 60 s par défaut). Si une clé Hugging Face est configurée sans ordre explicite, Hugging Face est essayé en premier. `LLM_PROVIDER` et `LLM_PROVIDER_ORDER` remplacent cet ordre ; vérifier ces variables sur l’hébergeur si Hugging Face n’est pas utilisé.
 
 ## Pipeline d'analyse
 

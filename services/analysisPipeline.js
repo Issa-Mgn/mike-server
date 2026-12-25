@@ -58,7 +58,7 @@ async function runPool(items, concurrency, worker) {
   if (firstError) throw firstError;
 }
 
-async function callJsonWithRetry(label, buildPrompt, options = {}, attempts = 3) {
+async function callJsonWithRetry(label, buildPrompt, options = {}, attempts = 2) {
   const system = options.system || 'Tu es un analyste conversationnel. Réponds uniquement en JSON valide, sans markdown.';
   let lastError;
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -73,6 +73,8 @@ async function callJsonWithRetry(label, buildPrompt, options = {}, attempts = 3)
         jsonMode: true,
         temperature: options.temperature ?? 0.35,
         maxTokens: options.maxTokens || 1600,
+        maxWaitMs: 45_000,
+        maxRounds: 30,
         ...(options.chatOptions || {})
       });
       let parsed;
@@ -687,20 +689,20 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     const prompt = buildMapPrompt(chunk, analyticsBrief);
     let dossier = null;
     let lastError = null;
-    for (let attempt = 0; attempt < 3 && !dossier; attempt++) {
+    for (let attempt = 0; attempt < 2 && !dossier; attempt++) {
       try {
         const raw = await llmClient.chat(
           'Tu es un analyste conversationnel rigoureux. Tu réponds uniquement en JSON valide, sans markdown.',
           prompt,
-          { jsonMode: true, temperature: attempt === 0 ? 0.25 : 0.35, maxTokens: 2400 }
+          { jsonMode: true, temperature: attempt === 0 ? 0.25 : 0.35, maxTokens: 2400, maxWaitMs: 45_000, maxRounds: 30 }
         );
         dossier = bindMapEvidence(normalizeDossier(validateMapResult(parseJsonLoose(raw))), chunk, messagesById);
         dossier.periode = dossier.periode || `${chunk.startTimestamp} → ${chunk.endTimestamp}`;
       } catch (error) {
         lastError = error;
         if (isFatalProviderError(error)) throw error;
-        console.warn(`   ⚠️ Tranche ${idx + 1}/${chunks.length} : tentative ${attempt + 1}/3 échouée — ${error.message}`);
-        if (attempt < 2) await sleep(400 * (attempt + 1));
+        console.warn(`   ⚠️ Tranche ${idx + 1}/${chunks.length} : tentative ${attempt + 1}/2 échouée — ${error.message}`);
+        if (attempt < 1) await sleep(250);
       }
     }
 
@@ -926,7 +928,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     questions_ouvertes: globalDossier.questions_ouvertes,
 
     meta: {
-      couverture: '100% des messages',
+      couverture: mapFailures === 0 ? '100% des messages' : 'Analyse partielle',
       messagesAnalyses: messages.length,
       messagesTexte: analytics.textMessages,
       messagesMedias: analytics.mediaMessages,

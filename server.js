@@ -23,6 +23,11 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 const uploadsDir = path.join(__dirname, 'uploads');
 
+// Render (et la plupart des hébergeurs) place l'app derrière un reverse proxy.
+// trust proxy = 1 permet d'utiliser req.ip de façon fiable (X-Forwarded-For
+// non falsifiable par le client pour le dernier hop).
+app.set('trust proxy', 1);
+
 fs.mkdirSync(uploadsDir, { recursive: true });
 
 // Configuration pour gérer de multiples requêtes concurrentes
@@ -105,15 +110,52 @@ const ANALYSIS_RESULT_TTL_HOURS = Math.max(1, Number(process.env.ANALYSIS_RESULT
 const ANALYSIS_RESULT_TTL_MS = ANALYSIS_RESULT_TTL_HOURS * 60 * 60 * 1000;
 const ANALYSIS_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
 
-// Tracking des IPs pour limite quotidienne (3 analyses/jour/IP)
+// Tracking des IPs pour limite quotidienne (2 analyses / 24h / IP par défaut)
 // Format: { ip: { analyses: [{timestamp, resetAt, analysisId}], count: number } }
 const ipTracking = new Map();
 
-const MAX_ANALYSES_PER_DAY = 3; // Limite de 3 analyses par jour
+const MAX_ANALYSES_PER_DAY = Math.max(
+  1,
+  Math.floor(Number(process.env.MAX_ANALYSES_PER_DAY) || 2)
+);
+const IP_QUOTA_FILE = process.env.QUOTA_STORAGE_FILE
+  || path.join(__dirname, 'data', 'ip-quota.json');
 
-// 🔄 RESET COMPLET au démarrage du serveur
-console.log('🧹 Reset complet de toutes les IPs enregistrées au démarrage');
-ipTracking.clear();
+// Persistance du quota sur disque : survit aux redémarrages du processus
+// (sur un hébergement à disque éphémère comme Render free, un redéploiement
+// réinitialise le fichier, mais pas un simple restart/crash).
+function loadIpTracking() {
+  try {
+    if (!fs.existsSync(IP_QUOTA_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(IP_QUOTA_FILE, 'utf8'));
+    const now = Date.now();
+    for (const [ip, data] of Object.entries(raw || {})) {
+      const analyses = Array.isArray(data?.analyses)
+        ? data.analyses.filter((a) => a && typeof a.resetAt === 'number' && now < a.resetAt)
+        : [];
+      if (analyses.length > 0) {
+        ipTracking.set(ip, { analyses, count: analyses.length });
+      }
+    }
+    console.log(`💾 Quota IA chargé depuis le disque : ${ipTracking.size} IP(s)`);
+  } catch (err) {
+    console.warn('⚠️ Impossible de charger le quota IA:', err.message);
+  }
+}
+
+function saveIpTracking() {
+  try {
+    fs.mkdirSync(path.dirname(IP_QUOTA_FILE), { recursive: true });
+    const tmpFile = `${IP_QUOTA_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(Object.fromEntries(ipTracking)), 'utf8');
+    fs.renameSync(tmpFile, IP_QUOTA_FILE);
+  } catch (err) {
+    console.warn('⚠️ Impossible de sauvegarder le quota IA:', err.message);
+  }
+}
+
+console.log(`📊 Limite quotidienne configurée : ${MAX_ANALYSES_PER_DAY} analyse(s) / 24h / IP`);
+loadIpTracking();
 
 // Nettoyer les anciens résultats régulièrement (jamais ceux encore en cours)
 setInterval(() => {
@@ -131,25 +173,32 @@ setInterval(() => {
 // Nettoyer les IPs expirées toutes les heures
 setInterval(() => {
   const now = Date.now();
+  let changed = false;
   for (const [ip, data] of ipTracking.entries()) {
+    const before = data.analyses.length;
     data.analyses = data.analyses.filter(analysis => now < analysis.resetAt);
     data.count = data.analyses.length;
 
+    if (data.analyses.length !== before) changed = true;
+
     if (data.analyses.length === 0) {
       ipTracking.delete(ip);
+      changed = true;
       console.log(`🧹 Reset limite IP: ${ip}`);
     }
   }
+  if (changed) saveIpTracking();
 }, 60 * 60 * 1000);
 
 /**
- * Obtenir l'IP du client
+ * Obtenir l'IP du client (fiable derrière le proxy Render)
  */
 function getClientIp(req) {
-  return req.headers['x-forwarded-for']?.split(',')[0].trim() ||
-         req.headers['x-real-ip'] ||
-         req.socket.remoteAddress ||
-         req.connection.remoteAddress;
+  const raw = req.ip ||
+    req.socket?.remoteAddress ||
+    req.connection?.remoteAddress ||
+    'unknown';
+  return String(raw).replace(/^::ffff:/, '');
 }
 
 /**
@@ -203,6 +252,7 @@ function recordAnalysis(ip, analysisId = null) {
   tracking.analyses.push({ timestamp: now, resetAt, analysisId });
   tracking.count = tracking.analyses.length;
   ipTracking.set(ip, tracking);
+  saveIpTracking();
 
   console.log(`📊 Analyse ${tracking.count}/${MAX_ANALYSES_PER_DAY} enregistrée pour IP: ${ip}, expire à ${new Date(resetAt).toISOString()}`);
 }
@@ -213,6 +263,7 @@ function refundAnalysisQuota(ip, analysisId) {
   tracking.analyses = tracking.analyses.filter(a => a.analysisId !== analysisId);
   tracking.count = tracking.analyses.length;
   if (tracking.analyses.length === 0) ipTracking.delete(ip);
+  saveIpTracking();
 }
 
 async function processAnalysisQueue() {
@@ -402,8 +453,10 @@ app.post('/api/analyze', upload.single('conversation'), async (req, res) => {
     console.log(`🚫 Limite atteinte pour IP: ${ip}, reste ${Math.floor(remainingTime / 1000 / 60)} minutes`);
     return res.status(429).json({
       error: 'Limite quotidienne atteinte',
-      message: 'Vous avez déjà effectué une analyse aujourd\'hui. Revenez demain !',
+      message: `Vous avez atteint la limite de ${MAX_ANALYSES_PER_DAY} analyses par jour. Revenez demain !`,
       remainingTime,
+      remainingAnalyses: 0,
+      maxAnalysesPerDay: MAX_ANALYSES_PER_DAY,
       nextResetAt,
       resetAt: nextResetAt
     });
@@ -509,6 +562,7 @@ app.post('/api/analyze', upload.single('conversation'), async (req, res) => {
               ae.result = { error: 'Aucun fichier .txt trouvé dans le .zip. Assurez-vous d\'avoir exporté correctement votre conversation WhatsApp.' };
               ae.timestamp = Date.now();
             }
+            refundAnalysisQuota(requestIp, analysisId);
             return null;
           }
           throw extractError;
@@ -524,6 +578,7 @@ app.post('/api/analyze', upload.single('conversation'), async (req, res) => {
             ae.result = { error: 'Aucun message valide détecté. Vérifiez que le fichier est bien un export WhatsApp.' };
             ae.timestamp = Date.now();
           }
+          refundAnalysisQuota(requestIp, analysisId);
           return null;
         }
 

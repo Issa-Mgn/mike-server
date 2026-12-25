@@ -110,7 +110,9 @@ const PROVIDER_DEFS = {
   }
 };
 
-const DEFAULT_PROVIDER_ORDER = ['groq', 'mistral', 'nvidia', 'huggingface', 'openrouter', 'cerebras', 'gemini', 'deepseek'];
+// Hugging Face est essayé en premier lorsqu'une clé HF/HUGGINGFACE est
+// configurée. LLM_PROVIDER ou LLM_PROVIDER_ORDER permettent de remplacer cet ordre.
+const DEFAULT_PROVIDER_ORDER = ['huggingface', 'groq', 'mistral', 'nvidia', 'openrouter', 'cerebras', 'gemini', 'deepseek'];
 const PLACEHOLDER_KEY_REGEX = /your_|placeholder|change_me|ta_cle|example|xxx+|123456/i;
 
 function parseDurationMs(value) {
@@ -454,8 +456,11 @@ class LLMClient {
     const maxTokens = options.maxTokens || 1600;
     const estimatedTokens = countTokens(systemPrompt) + countTokens(userMessage) + maxTokens + 120;
 
-    const maxRounds = options.maxRounds || 500;
-    const maxTotalWaitMs = options.maxWaitMs || Number(process.env.LLM_MAX_WAIT_MS) || 240_000;
+    // Éviter qu'une analyse reste bloquée plusieurs minutes sur chaque appel
+    // quand les quotas du fournisseur sont épuisés. Une autre clé/fournisseur
+    // est essayé pendant cette fenêtre, puis le pipeline peut continuer.
+    const maxRounds = options.maxRounds || 40;
+    const maxTotalWaitMs = options.maxWaitMs || Number(process.env.LLM_MAX_WAIT_MS) || 60_000;
     const startedAt = Date.now();
     let lastError = null;
     let round = 0;
