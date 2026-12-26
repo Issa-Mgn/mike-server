@@ -1108,6 +1108,33 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   };
 
   const analysis = enforceCommentedEvidence(analysisDraft, messagesById);
+  // Evidence cleanup may rebuild nested objects. Reassert the participant
+  // contract here so an optional provider field can never invalidate the
+  // entire report at the final schema check.
+  const cleanedParticipants = ensureArray(analysis.participants);
+  analysis.participants = finalParticipants.map((source, idx) => {
+    // Evidence filtering can remove a nested object. Reassociate by name so
+    // one removed profile cannot shift every later profile onto the wrong
+    // participant, and retain the source profile if cleanup removed it.
+    const cleaned = cleanedParticipants.find(item => item?.nom === source.nom) || cleanedParticipants[idx];
+    const normalized = cleaned && typeof cleaned === 'object' ? cleaned : {};
+    const score = normalized.note_sur_10 ?? source.note_sur_10;
+    const validScore = score === null || (typeof score === 'number' && Number.isFinite(score) && score >= 1 && score <= 10);
+    return {
+      ...source,
+      ...normalized,
+      nom: normalizeString(normalized.nom || source.nom),
+      accord_genre: ['unspecified', 'feminine', 'masculine', 'neutral'].includes(normalized.accord_genre)
+        ? normalized.accord_genre
+        : (source.accord_genre || 'unspecified'),
+      titre: normalizeString(normalized.titre || source.titre || 'Figure du dossier'),
+      role: normalizeString(normalized.role || source.role),
+      tics_de_langage: ensureArray(normalized.tics_de_langage),
+      note_sur_10: validScore ? score : null,
+      justification_note: normalizeString(normalized.justification_note ?? source.justification_note),
+      preuves: ensureArray(normalized.preuves ?? source.preuves)
+    };
+  });
   const reportValidation = validateReport(analysis);
   if (!reportValidation.valid) {
     throw new Error(`Rapport invalide : ${reportValidation.errors.slice(0, 5).join('; ')}`);
