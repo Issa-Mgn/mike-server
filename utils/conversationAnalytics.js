@@ -25,6 +25,13 @@ const LEXICONS = {
 
 const STOPWORDS = new Set([
   'les', 'des', 'une', 'dans', 'pour', 'pas', 'que', 'qui', 'quoi', 'est', 'sont', 'avec', 'sur', 'mais',
+  // Interjections, onomatopées et accusations de clavier qui ne sont pas des tics de langage
+  'inh', 'ahi', 'ah', 'ahh', 'aah', 'unh', 'uh', 'uhh', 'oh', 'ohh', 'eh', 'hein', 'hum', 'hmm', 'euh', 'euhh',
+  'ooo', 'oooh', 'ohhh', 'mdr', 'mdrr', 'ptdr', 'lol', 'lmao', 'pfff', 'pf', 'bof', 'bah', 'ben', 'bref',
+  'dac', 'daccord', "d'accord", 'd’accord', 'accord', 'ok', 'okay', 'oki', 'okii', 'oe', 'wsh', 'wesh',
+  'slt', 'bjr', 'bsr', 'cv', 'qq', 'qqn', 'tkt', 'jpp', 'ptn', 'bon', 'bah', 'hein', 'quoi', 'nan', 'ouais', 'ouai',
+  'merci', 'svp', 'stp', 'pardon', 'desole', 'désolé', 'desolee', 'désolée', 'cool', 'super', 'parfait', 'exact',
+  'genre', 'truc', 'trucs', 'machin', 'chose', 'choses', 'voila', 'voilà', 'vraiment', 'grave', 'trop', 'quand même',
   'ou', 'et', 'en', 'du', 'de', 'la', 'le', 'un', 'ce', 'cette', 'ces', 'mon', 'ma', 'mes', 'ton', 'ta',
   'tes', 'son', 'sa', 'ses', 'notre', 'nos', 'votre', 'vos', 'leur', 'leurs', 'au', 'aux', 'il', 'elle',
   'ils', 'elles', 'je', 'tu', 'nous', 'vous', 'on', 'me', 'te', 'se', 'ne', 'pas', 'plus', 'moi', 'toi',
@@ -105,6 +112,20 @@ function tokenize(text) {
     .filter(w => w.length >= 2);
 }
 
+const NOISE_INTERJECTION = /^(?:h+a*|h+e+|h+i+|h+u+|h+m+|o+h+|o+h*h+|a+h+|a+h*h+|e+h+|e+u+h+|b+a+h+|b+e+n+|b+o+n+|n+a+n+|n+o+n+|o+u+i+s?|o+u+a+i+s?|w+e+s+h+|s+l+t+|b+j+r+|b+s+r+|c+c+|m+d+r+|p+t+d+r+|l+o+l+|l+m+a+o+|x+d+|p+f+f+|b+r+r+|s+i+u+|j+a+j+a+|m+e+r+c+i|s+v+p+|s+t+p+|o+k+a*y?|d+a+c+|a+y+i+|a+y+e+|y+e+p+|n+d+a+n+g+|w+a+i+|w+a+l+o+|w+h+a+t+|t+a+s+|t+s+|r+i+e+n+|o+e+|p+u+t+a+i+n+|f+o+i+s+|c+a+r+r+e*m*e+n+t+|m+o+r+e*|d+e+g+a+g+e+|a+r+r+e*t+e+|s+i+s+i+|s+a+m+a+|s+m+a+h+|h+a+a+n+|m+e*u+f+|w+a+h+|k+h+a+|k+h+a+r+a+|z+a+m+a+n+)$/i;
+
+function isNoiseToken(token) {
+  const t = String(token || '').toLowerCase();
+  if (!t) return true;
+  if (STOPWORDS.has(t)) return true;
+  if (NOISE_INTERJECTION.test(t)) return true;
+  // Allongements d'une même lettre (ex: "ouiiiii", "nonnn", "hahaha")
+  if (/^(.)\1{2,}$/u.test(t)) return true;
+  // Mots d'une seule lettre utile (y, a...) ou chiffres isolés
+  if (t.length < 3) return true;
+  return false;
+}
+
 function isMediaMessage(text) {
   const trimmed = String(text || '').trim();
   return MEDIA_PLACEHOLDER_REGEX.test(trimmed) || MEDIA_REGEX.test(trimmed);
@@ -113,18 +134,23 @@ function isMediaMessage(text) {
 /**
  * Compte unigrammes (hors stopwords) et bigrammes (contenant au moins un mot porteur)
  */
-function countExpressionsFromTokens(tokensList) {
+function countExpressionsFromTokens(tokensList, excludedTokens = null) {
+  const excluded = excludedTokens instanceof Set ? excludedTokens : new Set();
   const counts = new Map();
   for (const self of tokensList) {
     for (let i = 0; i < self.tokens.length; i++) {
       const w = self.tokens[i];
-      if (w.length >= 3 && !STOPWORDS.has(w)) {
+      if (!isNoiseToken(w) && !excluded.has(w)) {
         counts.set(w, (counts.get(w) || 0) + 1);
       }
       if (i + 1 < self.tokens.length) {
         const a = self.tokens[i];
         const b = self.tokens[i + 1];
-        if ((!STOPWORDS.has(a) || !STOPWORDS.has(b)) && a.length + b.length >= 4) {
+        // Un bigramme dont un mot est un prénom du groupe ou une onomatopée
+        // décrit juste "qui parle de qui", pas une signature linguistique.
+        if (excluded.has(a) || excluded.has(b)) continue;
+        if (isNoiseToken(a) && isNoiseToken(b)) continue;
+        if (a.length + b.length >= 4) {
           const bi = `${a} ${b}`;
           counts.set(bi, (counts.get(bi) || 0) + 1);
         }
@@ -381,19 +407,24 @@ function computeConversationAnalytics(messages) {
   // Dernier mot du dernier bloc de conversation
   if (lastAuthor) ensure(lastAuthor).lastWords++;
 
-  // Expressions : comptage global et par participant
+  // Expressions : comptage global et par participant.
+  // Les prénoms du groupe et les interjections sont exclus des tics.
+  const authorNameTokens = new Set();
+  for (const author of byAuthor.keys()) {
+    for (const token of tokenize(author)) authorNameTokens.add(token);
+  }
   const globalTokens = [];
   for (const p of byAuthor.values()) {
     for (const t of p.tokensList) globalTokens.push(t);
   }
-  const globalCounts = countExpressionsFromTokens(globalTokens);
+  const globalCounts = countExpressionsFromTokens(globalTokens, authorNameTokens);
   const selectedExpressions = new Set(
     sortCounts(globalCounts, 3, 60).map(e => e.expr)
   );
 
   const participantCounts = new Map();
   for (const [author, p] of byAuthor.entries()) {
-    const counts = countExpressionsFromTokens(p.tokensList);
+    const counts = countExpressionsFromTokens(p.tokensList, authorNameTokens);
     participantCounts.set(author, counts);
     for (const e of sortCounts(counts, 3, 30)) selectedExpressions.add(e.expr);
   }
@@ -587,7 +618,7 @@ function computeConversationAnalytics(messages) {
       avgWords: tl.textCount ? round(tl.words / tl.textCount) : 0,
       laughs: tl.laughs,
       questions: tl.questions,
-      topExpressions: sortCounts(countExpressionsFromTokens(tl.texts.map(t => ({ tokens: tokenize(t) }))), 2, 4)
+      topExpressions: sortCounts(countExpressionsFromTokens(tl.texts.map(t => ({ tokens: tokenize(t) })), authorNameTokens), 2, 4)
     }));
 
   const busiestDays = [...dayMap.values()]
@@ -642,18 +673,46 @@ function computeConversationAnalytics(messages) {
  * Sélectionne des messages représentatifs d'un participant répartis sur TOUTE
  * la chronologie (échantillonnage stratifié), avec leurs identifiants globaux.
  */
+function evidenceQualityScore(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return -100;
+  const words = raw.split(/\s+/).filter(Boolean);
+  const contentTokens = tokenize(raw).filter(t => !isNoiseToken(t));
+  let score = contentTokens.length * 2 + Math.min(words.length, 16);
+  if (raw.length >= 24 && raw.length <= 180) score += 3;
+  if (raw.length < 12) score -= 4;
+  if (/\?/.test(raw)) score += 1;
+  if (/[!]/.test(raw)) score += 1;
+  if (contentTokens.length < 2) score -= 6;
+  // Les réponses purement phatiques ("ok", "d'accord", "mdr") ne prouvent rien.
+  if (/^(?:ok(?:ay)?|d'accord|d’accord|oui|non|mdr+|ptdr+|lol|merci|svp|stp|pardon)[\s.!?]*$/i.test(raw)) score -= 8;
+  return score;
+}
+
 function buildParticipantEvidence(messages, author, maxQuotes = 60) {
+  // On retire le bruit (prénoms/onomatopées) des messages pour mieux classer.
+  const authorNameTokens = new Set();
+  const seenAuthors = new Set();
+  for (const m of messages) {
+    if (seenAuthors.has(m.author)) continue;
+    seenAuthors.add(m.author);
+    for (const token of tokenize(m.author)) authorNameTokens.add(token);
+  }
   const candidates = [];
   messages.forEach((m, index) => {
     if (m.author !== author || !isPersonalStyleMessage(m)) return;
     const text = String(m.message || '').trim();
     if (!text || isMediaMessage(text)) return;
-    if (text.length < 3 || text.length > 220) return;
+    if (text.length < 4 || text.length > 240) return;
+    if (/^\p{Extended_Pictographic}+$/u.test(text)) return;
+    const contentTokens = tokenize(text).filter(t => !isNoiseToken(t) && !authorNameTokens.has(t));
+    if (!contentTokens.length) return;
     candidates.push({
-      id: index + 1,
+      id: m.id ?? index + 1,
       timestamp: m.timestamp,
       message: text,
-      length: text.length
+      length: text.length,
+      score: evidenceQualityScore(text)
     });
   });
 
@@ -662,15 +721,22 @@ function buildParticipantEvidence(messages, author, maxQuotes = 60) {
   }
 
   const selected = [];
+  const seenTexts = new Set();
   const bucketSize = candidates.length / maxQuotes;
   for (let i = 0; i < maxQuotes; i++) {
     const start = Math.floor(i * bucketSize);
     const end = Math.max(start + 1, Math.floor((i + 1) * bucketSize));
-    const bucket = candidates.slice(start, end);
-    // Privilégier un message suffisamment informatif dans chaque tranche
-    const picked = bucket.find(c => c.length >= 10 && c.length <= 170) || bucket[0];
+    const bucket = candidates.slice(start, end)
+      .sort((a, b) => b.score - a.score || b.length - a.length);
+    const picked = bucket.find(candidate => {
+      const key = normalizeText(candidate.message).replace(/\s+/g, ' ').slice(0, 80);
+      if (!key || seenTexts.has(key)) return false;
+      seenTexts.add(key);
+      return true;
+    }) || bucket[0];
     if (picked) selected.push({ id: picked.id, timestamp: picked.timestamp, message: picked.message });
   }
+  // Remettre l'échantillon dans l'ordre chronologique pour que le LLM voie l'évolution.
   return selected;
 }
 
@@ -798,6 +864,7 @@ module.exports = {
   parseTimestamp,
   normalizeText,
   tokenize,
+  isNoiseToken,
   computeConversationAnalytics,
   selectSegmentEvidence,
   buildAnalyticsDigest,

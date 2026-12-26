@@ -42,6 +42,41 @@ function isFatalProviderError(error) {
   return Boolean(error?.fatal) || /Aucune clé API configurée/i.test(error?.message || '');
 }
 
+// Les périodes fusionnées sont des chaînes « début → fin ». Sans ce nettoyage,
+// chaque vague de fusion concatène les chaînes précédentes et produit des
+// périodes illisibles (et des doublons de dates).
+function periodStart(period) {
+  const parts = String(period || '').split('→').map(part => part.trim()).filter(Boolean);
+  return parts[0] || '';
+}
+
+function periodEnd(period) {
+  const parts = String(period || '').split('→').map(part => part.trim()).filter(Boolean);
+  return parts[parts.length - 1] || '';
+}
+
+function mergePeriods(first, last) {
+  const start = periodStart(first);
+  const end = periodEnd(last);
+  if (start && end) return start === end ? start : `${start} → ${end}`;
+  return start || end || '';
+}
+
+function uniqueSentences(texts, maxLength = 420) {
+  const seen = new Set();
+  const out = [];
+  for (const text of texts || []) {
+    for (const sentence of String(text || '').split(/(?<=[.!?])\s+/)) {
+      const clean = sentence.trim();
+      const key = normalizeForQuote(clean).slice(0, 140);
+      if (!clean || !key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out.join(' ').slice(0, maxLength).trim();
+}
+
 async function runPool(items, concurrency, worker) {
   if (!items.length) return;
   let cursor = 0;
@@ -194,7 +229,13 @@ function wordsIn(value) {
 
 function compactExactExcerpt(sourceText, maxWords) {
   const words = String(sourceText || '').trim().split(/\s+/).filter(Boolean);
-  return words.slice(0, Math.min(words.length, maxWords)).join(' ').slice(0, 120).trim();
+  let excerpt = words.slice(0, Math.min(words.length, maxWords)).join(' ');
+  if (excerpt.length > 120) {
+    excerpt = excerpt.slice(0, 120);
+    const lastSpace = excerpt.lastIndexOf(' ');
+    if (lastSpace > 24) excerpt = excerpt.slice(0, lastSpace);
+  }
+  return excerpt.trim();
 }
 
 function stripInlineQuotes(value) {
@@ -222,11 +263,21 @@ function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), pare
   if (hasQuote) {
     const verified = verifyCitationRecord(value, messagesById);
     if (!verified || seenIds.has(verified.id)) return null;
-    const availableWords = wordsIn(comment);
-    const allowedWords = Math.floor(availableWords / 4);
-    if (allowedWords < 2) return null;
-    const excerpt = compactExactExcerpt(verified.citation, allowedWords);
-    if (!excerpt || excerpt.length > 120) return null;
+    const commentWords = wordsIn(comment);
+    if (commentWords < 4) return null;
+    // Le commentaire doit rester plus substantiel que l'extrait, mais on ne
+    // coupe JAMAIS une citation à 1-2 mots (« Tu as », « Bien le ») : si le
+    // commentaire est court, on garde au moins 6 mots (≤ 18) de la preuve.
+    const submitted = [value.citation, value.preuve, value.quote]
+      .find(candidate => typeof candidate === 'string' && candidate.trim());
+    let baseText = verified.citation;
+    if (submitted && normalizeForQuote(verified.citation).includes(normalizeForQuote(submitted))) {
+      baseText = submitted.trim();
+    }
+    if (wordsIn(baseText) < 4 && wordsIn(verified.citation) >= 4) baseText = verified.citation;
+    const maxWords = Math.max(6, Math.min(18, Math.floor(commentWords / 2)));
+    const excerpt = compactExactExcerpt(baseText, maxWords);
+    if (!excerpt || excerpt.length < 4 || excerpt.length > 120) return null;
     const quoteKey = `quote:${normalizeForQuote(excerpt)}`;
     if (seenIds.has(quoteKey)) return null;
     seenIds.add(verified.id);
@@ -327,7 +378,7 @@ function normalizeDossier(d) {
 
 function fallbackMergedDossier(group) {
   const base = normalizeDossier({
-    periode: `${group[0]?.periode || ''} → ${group[group.length - 1]?.periode || ''}`,
+    periode: mergePeriods(group[0]?.periode, group[group.length - 1]?.periode),
     resume: group.map(d => d.resume).filter(Boolean).join(' ').slice(0, 800),
     sujets: group.flatMap(d => d.sujets || []).slice(0, 10),
     moments: group.flatMap(d => d.moments || []).slice(0, 12),
@@ -362,6 +413,11 @@ function groupDossiersForMerge(dossiers, maxGroupTokens = 2600, maxGroupSize = 6
   return groups;
 }
 
+function isIdLike(value) {
+  return value !== null && value !== undefined && value !== '' &&
+    Number.isInteger(Number(value)) && Number(value) > 0;
+}
+
 function normalizeGlobalDossier(d) {
   const obj = (d && typeof d === 'object') ? d : {};
   const dyn = obj.dynamique_relationnelle;
@@ -383,12 +439,12 @@ function normalizeGlobalDossier(d) {
       theme: normalizeString(t.theme),
       description: normalizeString(t.description),
       periodes: normalizeString(t.periodes),
-      citations: ensureArray(t.citations).map(c => Number.isInteger(Number(c)) ? { id: Number(c) } : normalizeString(c))
+      citations: ensureArray(t.citations).map(c => isIdLike(c) ? { id: Number(c) } : normalizeString(c))
     } : { theme: normalizeString(t) })),
     patterns_transversaux: ensureArray(obj.patterns_transversaux).map(p => (typeof p === 'object' && p ? {
       pattern: normalizeString(p.pattern),
       participants: ensureArray(p.participants).map(normalizeString),
-      citations: ensureArray(p.citations).map(c => Number.isInteger(Number(c)) ? { id: Number(c) } : (typeof c === 'object' && c ? {
+      citations: ensureArray(p.citations).map(c => isIdLike(c) ? { id: Number(c) } : (typeof c === 'object' && c ? {
         id: c.id ?? null,
         citation: normalizeString(c.citation),
         auteur: normalizeString(c.auteur),
@@ -402,19 +458,19 @@ function normalizeGlobalDossier(d) {
       : (normalizeString(dyn) ? { resume: normalizeString(dyn) } : {}),
     sous_entendus: ensureArray(obj.sous_entendus).map(s => (typeof s === 'object' && s ? {
       observation: normalizeString(s.observation),
-      indice: Number.isInteger(Number(s.indice)) ? { id: Number(s.indice) } : normalizeString(s.indice),
+      indice: isIdLike(s.indice) ? { id: Number(s.indice) } : normalizeString(s.indice),
       participants: ensureArray(s.participants).map(normalizeString)
     } : { observation: normalizeString(s), indice: '', participants: [] })),
     contradictions: ensureArray(obj.contradictions).map(c => (typeof c === 'object' && c ? {
       qui: normalizeString(c.qui),
       contradiction: normalizeString(c.contradiction),
-      preuves: ensureArray(c.preuves).map(p => Number.isInteger(Number(p)) ? { id: Number(p) } : normalizeString(p))
+      preuves: ensureArray(c.preuves).map(p => isIdLike(p) ? { id: Number(p) } : normalizeString(p))
     } : { qui: '', contradiction: normalizeString(c), preuves: [] })),
     running_gags: ensureArray(obj.running_gags).map(g => (typeof g === 'object' && g ? {
       gag: normalizeString(g.gag),
       origine: normalizeString(g.origine),
       evolution: normalizeString(g.evolution),
-      citations: ensureArray(g.citations).map(c => Number.isInteger(Number(c)) ? { id: Number(c) } : normalizeString(c))
+      citations: ensureArray(g.citations).map(c => isIdLike(c) ? { id: Number(c) } : normalizeString(c))
     } : { gag: normalizeString(g), origine: '', evolution: '', citations: [] })),
     roles: (obj.roles && typeof obj.roles === 'object' && !Array.isArray(obj.roles))
       ? Object.fromEntries(Object.entries(obj.roles).map(([k, v]) => [k, normalizeString(v)]))
@@ -425,7 +481,7 @@ function normalizeGlobalDossier(d) {
     faits_marquants: ensureArray(obj.faits_marquants).map(f => (typeof f === 'object' && f ? {
       date: normalizeString(f.date),
       fait: normalizeString(f.fait),
-      preuve: Number.isInteger(Number(f.preuve)) ? { id: Number(f.preuve) } : normalizeString(f.preuve)
+      preuve: isIdLike(f.preuve) ? { id: Number(f.preuve) } : normalizeString(f.preuve)
     } : { date: '', fait: normalizeString(f), preuve: '' })),
     questions_ouvertes: ensureArray(obj.questions_ouvertes).map(normalizeString),
     preuves_clefs: ensureArray(obj.preuves_clefs).map(p => (typeof p === 'object' && p ? {
@@ -442,38 +498,80 @@ function normalizeGlobalDossier(d) {
 
 function buildFallbackGlobalDossier(dossiers, analytics) {
   const parts = dossiers.map((d, i) => ({ d, i }));
-  const actCount = Math.min(5, Math.max(1, parts.length));
+  const actCount = Math.min(3, Math.max(1, parts.length));
   const actSize = Math.max(1, Math.ceil(parts.length / actCount));
-  const actLabels = ['DÉBUT', 'DÉBUT-MILIEU', 'MILIEU', 'MILIEU-FIN', 'FIN'];
+  const actLabels = ['Début de la conversation', 'Milieu de la conversation', 'Fin de la conversation'];
   const arc = [];
   for (let i = 0; i < parts.length; i += actSize) {
     const group = parts.slice(i, i + actSize).map(x => x.d);
     const idx = arc.length;
     arc.push({
-      periode: actCount === 1 ? 'DÉBUT → FIN' : (actLabels[Math.min(idx, 4)] || `ACTE ${idx + 1}`),
-      dates: group[0]?.periode || group[0]?.periode_couverte || '',
-      titre: truncate(group[0]?.resume || `Période ${idx + 1}`, 60),
-      description: group.map(d => d.resume).filter(Boolean).join(' ').slice(0, 700),
+      periode: actCount === 1 ? 'DÉBUT → FIN' : (['DÉBUT', 'MILIEU', 'FIN'][idx] || `ACTE ${idx + 1}`),
+      dates: mergePeriods(group[0]?.periode, group[group.length - 1]?.periode),
+      titre: actLabels[Math.min(idx, actLabels.length - 1)],
+      description: uniqueSentences(group.map(d => d.resume).filter(Boolean), 420),
       preuves: group.flatMap(d => (d.citations_cles || []).slice(0, 2)).slice(0, 3)
     });
   }
-  const allCitations = dossiers.flatMap(d => d.citations_cles || []).filter(c => c?.citation);
+  const allCitations = dedupeQuotes(
+    dossiers.flatMap(d => d.citations_cles || []).filter(c => c?.citation)
+  );
+  const questions = [];
+  const seenQuestions = new Set();
+  for (const d of dossiers) {
+    for (const q of d.non_resolus || []) {
+      const clean = normalizeString(q).trim();
+      const key = normalizeForQuote(clean).slice(0, 120);
+      if (!clean || seenQuestions.has(key)) continue;
+      seenQuestions.add(key);
+      questions.push(clean);
+    }
+  }
+  const transversal = [];
+  const seenTransversal = new Set();
+  for (const d of dossiers) {
+    for (const lien of d.liens_transversaux || []) {
+      const clean = normalizeString(lien).trim();
+      const key = normalizeForQuote(clean).slice(0, 120);
+      if (!clean || seenTransversal.has(key)) continue;
+      seenTransversal.add(key);
+      transversal.push(clean);
+    }
+  }
+  const sousEntendus = [];
+  const seenSousEntendus = new Set();
+  for (const d of dossiers) {
+    for (const item of d.sous_entendus || []) {
+      const clean = normalizeString(item).trim();
+      const key = normalizeForQuote(clean).slice(0, 120);
+      if (!clean || seenSousEntendus.has(key)) continue;
+      seenSousEntendus.add(key);
+      sousEntendus.push({ observation: clean, indice: '', participants: [] });
+    }
+  }
   return normalizeGlobalDossier({
-    verdict_global: `Conversation de ${analytics.totalMessages} messages entre ${Object.keys(analytics.participants).join(' et ')} sur ${analytics.durationMonths} mois.`,
+    verdict_global: '',
     arc_chronologique: arc,
     themes_majeurs: [],
-    patterns_transversaux: dossiers.flatMap(d => d.liens_transversaux || []).slice(0, 6).map(l => ({ pattern: truncate(l, 120), interpretation: l })),
-    dynamique_relationnelle: {
-      equilibre: `Répartition : ${Object.values(analytics.participants).map(p => `${p.author} ${p.sharePct}%`).join(', ')}`
-    },
-    sous_entendus: dossiers.flatMap(d => d.sous_entendus || []).slice(0, 8).map(s => ({ observation: normalizeString(s), indice: '', participants: [] })),
+    patterns_transversaux: transversal.slice(0, 4).map(lien => {
+      const firstSentence = String(lien).split(/(?<=[.!?])\s+/)[0] || lien;
+      return {
+        pattern: truncate(firstSentence, 110),
+        participants: [],
+        citations: [],
+        interpretation: lien,
+        pourquoi_invisible: ''
+      };
+    }),
+    dynamique_relationnelle: {},
+    sous_entendus: sousEntendus.slice(0, 4),
     contradictions: [],
     running_gags: [],
     roles: {},
     evolution: {},
     faits_marquants: [],
-    questions_ouvertes: dossiers.flatMap(d => d.non_resolus || []).slice(0, 6),
-    preuves_clefs: allCitations.slice(0, 18).map(c => ({
+    questions_ouvertes: questions.slice(0, 6),
+    preuves_clefs: allCitations.slice(0, 12).map(c => ({
       id: c.id, auteur: c.auteur, timestamp: c.timestamp, citation: c.citation, moment: '', type: '', pourquoi: ''
     }))
   });
@@ -544,15 +642,17 @@ function limitGlobalSections(dossier) {
 
 function buildParticipantFallback(pStat, globalDossier, gender = 'unspecified') {
   const role = globalDossier?.roles?.[pStat.author] || '';
+  // Un portrait non généré ne doit pas se déguiser en vrai dossier avec des
+  // tics qui sont en réalité des onomatopées ou des statistiques recrachées.
   return {
     nom: pStat.author,
     accord_genre: gender,
-    titre: 'Figure du dossier',
-    role: role || `${pStat.author} représente ${pStat.sharePct}% des messages avec ${pStat.avgWords} mots par message en moyenne.`,
-    style_communication: `${pStat.avgWords} mots/message en moyenne, pic d'activité à ${pStat.peakHour}, ${pStat.mediaPct}% de médias, ${pStat.nightPct}% de messages nocturnes.`,
+    titre: '',
+    role: role || '',
+    style_communication: '',
     signature_linguistique: '',
-    tics_de_langage: pStat.topExpressions.slice(0, 3).map(e => `${e.expr} revient ${e.count} fois`),
-    ratio_initiateur_repondeur: `${pStat.initiatedPct}% des reprises de bloc, réponse médiane ${pStat.medianResponseMin ?? '?'} min`,
+    tics_de_langage: [],
+    ratio_initiateur_repondeur: '',
     moment_revelateur: '',
     evolution: globalDossier?.evolution?.[pStat.author] || '',
     sous_texte: '',
@@ -584,17 +684,24 @@ function normalizeParticipantProfile(raw, author, corpus, messages, gender = 'un
   } : { citation: normalizeString(p), timestamp: '', pourquoi: '' })).filter(p => p.citation);
   const verified = verifyEvidenceList(preuvesRaw, corpus).verified.flatMap(proof => {
     const quote = normalizeForQuote(proof.citation);
-    const matches = messages.filter(message => message.author === author && quote.length >= 8 && normalizeForQuote(message.message).includes(quote));
-    if (matches.length !== 1) return [];
+    if (quote.length < 8) return [];
+    const matches = messages.filter(message => message.author === author && normalizeForQuote(message.message).includes(quote));
+    if (!matches.length) return [];
+    // Plusieurs messages identiques du même auteur restent une preuve valable.
     const source = matches[0];
     return [{ id: source.id, citation: source.message, timestamp: source.timestamp, auteur: source.author, pourquoi: proof.pourquoi }];
   }).slice(0, 3);
-  const rawScore = Number(obj.note_sur_10);
+  let rawScoreValue = obj.note_sur_10;
+  if (typeof rawScoreValue === 'string') {
+    const match = rawScoreValue.match(/(\d+(?:[.,]\d+)?)/);
+    rawScoreValue = match ? Number(match[1].replace(',', '.')) : NaN;
+  }
+  const rawScore = Number(rawScoreValue);
   const note = Number.isFinite(rawScore) && rawScore >= 1 && rawScore <= 10 ? rawScore : null;
   return {
     nom: author,
     accord_genre: gender,
-    titre: normalizeString(obj.titre || 'Figure du dossier'),
+    titre: normalizeString(obj.titre || ''),
     role: normalizeString(obj.role || ''),
     style_communication: normalizeString(obj.style_communication || ''),
     signature_linguistique: normalizeString(obj.signature_linguistique || ''),
@@ -853,7 +960,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
       if (group.length === 1) {
         nextDossiers[gi] = normalizeDossier(group[0]);
       } else {
-        const periodLabel = `${group[0].periode || ''} → ${group[group.length - 1].periode || ''}`;
+        const periodLabel = mergePeriods(group[0].periode, group[group.length - 1].periode);
         try {
           const parsed = await callJsonWithRetry(
             `Fusion lot ${gi + 1}`,
@@ -888,24 +995,41 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   // ── 5. Synthèse globale ──────────────────────────────────────────────────
   report('global', 64, 'Synthèse transversale de toute la conversation…');
   let globalDossier = null;
-  try {
-    const rawGlobal = await callJsonWithRetry(
-      'Synthèse globale',
-      () => buildGlobalSynthesisPrompt(currentDossiers, contextHint,
-        analytics.timeline.map(month => `${month.period}: ${month.total} messages (${Object.entries(month.byParticipant).map(([name, count]) => `${name} ${count}`).join(', ')})`).join('\n'), scenes),
-      {
-        llmClient,
-        system: 'Tu es l’enquêteur-analyste principal d’une conversation complète. Réponds uniquement en JSON valide, sans markdown.',
-        temperature: 0.35,
-        maxTokens: 3400,
-        validate: validateGlobalResult
-      },
-      3
-    );
-    globalDossier = capEvidenceReuse(bindEvidence(normalizeGlobalDossier(rawGlobal), messagesById));
-  } catch (error) {
-    if (isFatalProviderError(error)) throw error;
-    console.warn(`⚠️ Synthèse globale échouée : ${error.message} — fallback à partir des tranches`);
+  let globalFallbackUsed = false;
+  const monthlyCoverage = analytics.timeline
+    .map(month => `${month.period}: ${month.total} messages (${Object.entries(month.byParticipant).map(([name, count]) => `${name} ${count}`).join(', ')})`)
+    .join('\n');
+  let lastGlobalError = null;
+  for (const mode of [{ tight: false, waitMs: 60_000, attempts: 2 }, { tight: true, waitMs: 120_000, attempts: 2 }]) {
+    try {
+      const rawGlobal = await callJsonWithRetry(
+        mode.tight ? 'Synthèse globale (version compacte)' : 'Synthèse globale',
+        () => buildGlobalSynthesisPrompt(currentDossiers, contextHint, monthlyCoverage, scenes, { tight: mode.tight }),
+        {
+          llmClient,
+          system: 'Tu es Mike, stand-upper et enquêteur-analyste d’une conversation complète : très drôle, direct, cash et mordant sur les comportements, mais toujours factuel. Réponds uniquement en JSON valide, sans markdown.',
+          temperature: mode.tight ? 0.4 : 0.45,
+          maxTokens: mode.tight ? 3000 : 3400,
+          validate: validateGlobalResult,
+          chatOptions: { maxWaitMs: mode.waitMs }
+        },
+        mode.attempts
+      );
+      globalDossier = capEvidenceReuse(bindEvidence(normalizeGlobalDossier(rawGlobal), messagesById));
+      if (globalDossier.arc_chronologique?.length || globalDossier.themes_majeurs?.length || globalDossier.patterns_transversaux?.length) {
+        globalFallbackUsed = false;
+        break;
+      }
+      globalDossier = null;
+    } catch (error) {
+      if (isFatalProviderError(error)) throw error;
+      lastGlobalError = error;
+      console.warn(`⚠️ Synthèse globale${mode.tight ? ' compacte' : ''} échouée : ${error.message}`);
+    }
+  }
+  if (!globalDossier) {
+    console.warn(`⚠️ Synthèse globale en repli structuré${lastGlobalError ? ` (${lastGlobalError.message})` : ''}`);
+    globalFallbackUsed = true;
     globalDossier = buildFallbackGlobalDossier(currentDossiers, analytics);
   }
 
@@ -939,41 +1063,57 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   let participantsDone = 0;
   let participantFailures = 0;
   const otherRoles = globalDossier.roles || {};
+  const failedParticipantIndexes = [];
+
+  const buildParticipantRequest = (pStat, { tight = false, maxQuotes = 50 } = {}) => {
+    const quotes = buildParticipantEvidence(messages, pStat.author, maxQuotes);
+    const gender = genderFor(pStat.author);
+    return {
+      pStat,
+      gender,
+      system: 'Tu es "Mike", stand-upper et analyste rigoureux de conversations WhatsApp : TRÈS DRÔLE, DIRECT, cash, punchlines nettes, roast affectueux, faits vérifiés. Pas de langue de bois. Réponds uniquement en JSON valide, sans markdown.',
+      options: {
+        llmClient,
+        system: 'Tu es "Mike", stand-upper et analyste rigoureux de conversations WhatsApp : TRÈS DRÔLE, DIRECT, cash, punchlines nettes, roast affectueux, faits vérifiés. Pas de langue de bois. Réponds uniquement en JSON valide, sans markdown.',
+        temperature: tight ? 0.6 : 0.75,
+        maxTokens: tight ? 2000 : 2400,
+        validate: value => {
+          // Validation volontairement souple : un portrait avec une note
+          // manquante reste mille fois plus utile qu'un fallback statistique.
+          if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new Error('Portrait JSON invalide : objet attendu');
+          }
+          const hasContent = [value.role, value.style_communication, value.titre]
+            .some(field => typeof field === 'string' && field.trim());
+          if (!hasContent) throw new Error('Portrait JSON invalide : contenu du portrait manquant');
+        },
+        chatOptions: tight ? { maxWaitMs: 120_000 } : { maxWaitMs: 60_000 }
+      },
+      prompt: () => buildParticipantPrompt(
+        pStat, quotes, globalDossier, otherRoles, analyticsBrief, contextHint,
+        pStat.author === viewerParticipant, scenes, gender,
+        { tight, maxQuotes }
+      )
+    };
+  };
 
   await runPool(participantStatsList, concurrency, async (pStat, idx) => {
-    const quotes = buildParticipantEvidence(messages, pStat.author, 50);
-    const gender = genderFor(pStat.author);
+    const request = buildParticipantRequest(pStat, { tight: false, maxQuotes: 50 });
     let profile = null;
     try {
       const parsed = await callJsonWithRetry(
         `Portrait ${pStat.author}`,
-        () => buildParticipantPrompt(pStat, quotes, globalDossier, otherRoles, analyticsBrief, contextHint, pStat.author === viewerParticipant, scenes, gender),
-        {
-          llmClient,
-          system: 'Tu es "Mike", analyste comédien et rigoureux de conversations WhatsApp. Réponds uniquement en JSON valide, sans markdown.',
-          temperature: 0.6,
-          maxTokens: 2400,
-          validate: value => {
-            if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.role !== 'string') {
-              throw new Error('Portrait JSON invalide : objet ou champ role manquant');
-            }
-            if (pStat.messages >= 5 && value.note_sur_10 === null) {
-              throw new Error('Portrait JSON invalide : note attendue quand le participant a assez de messages');
-            }
-            if (value.note_sur_10 !== null && (!Number.isFinite(Number(value.note_sur_10)) || Number(value.note_sur_10) < 1 || Number(value.note_sur_10) > 10)) {
-              throw new Error('Portrait JSON invalide : note hors intervalle');
-            }
-            if (value.note_sur_10 !== null && (typeof value.justification_note !== 'string' || !value.justification_note.trim())) throw new Error('Portrait JSON invalide : justification de note absente');
-          }
-        },
-        3
+        request.prompt,
+        request.options,
+        2
       );
-      profile = normalizeParticipantProfile(parsed, pStat.author, corpus, messages, gender);
+      profile = normalizeParticipantProfile(parsed, pStat.author, corpus, messages, request.gender);
     } catch (error) {
       if (isFatalProviderError(error)) throw error;
-      console.warn(`⚠️ Portrait de ${pStat.author} échoué : ${error.message} — fallback`);
+      console.warn(`⚠️ Portrait de ${pStat.author} échoué : ${error.message} — nouvelle tentative après les autres`);
       participantFailures++;
-      profile = buildParticipantFallback(pStat, globalDossier, gender);
+      failedParticipantIndexes.push(idx);
+      profile = buildParticipantFallback(pStat, globalDossier, request.gender);
     }
     participantProfiles[idx] = profile;
     participantsDone++;
@@ -982,6 +1122,36 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     console.log(`   👤 Portrait de ${pStat.author} terminé (${profile.preuves.length} preuves vérifiées)`);
   });
 
+  // Deuxième passe séquentielle, contexte compact et attente plus longue :
+  // quand le pool IA sature après le MAP, les premiers portraits échouent
+  // puis les suivants passent. On rattrape les échecs au lieu de livrer un
+  // profil factice « Figure du dossier ».
+  if (failedParticipantIndexes.length) {
+    console.log(`🔁 Nouvelle tentative pour ${failedParticipantIndexes.length} portrait(s) en repli…`);
+    for (const idx of [...failedParticipantIndexes]) {
+      const pStat = participantStatsList[idx];
+      const request = buildParticipantRequest(pStat, { tight: true, maxQuotes: 26 });
+      try {
+        const parsed = await callJsonWithRetry(
+          `Portrait ${pStat.author} (repli compact)`,
+          request.prompt,
+          { ...request.options, temperature: 0.4, chatOptions: { maxWaitMs: 180_000 } },
+          2
+        );
+        participantProfiles[idx] = normalizeParticipantProfile(parsed, pStat.author, corpus, messages, request.gender);
+        participantFailures = Math.max(0, participantFailures - 1);
+        failedParticipantIndexes.splice(failedParticipantIndexes.indexOf(idx), 1);
+        console.log(`   ✅ Portrait de ${pStat.author} récupéré en repli compact`);
+      } catch (error) {
+        if (isFatalProviderError(error)) throw error;
+        console.warn(`   ⚠️ Portrait de ${pStat.author} toujours indisponible : ${error.message}`);
+      }
+    }
+  }
+  const fallbackParticipantNames = participantProfiles
+    .map((profile, idx) => (profile?.titre ? null : participantStatsList[idx]?.author))
+    .filter(Boolean);
+
   // ── 7. Awards, puis récit et verdict dans des appels distincts ────────────
   report('report', 87, 'Sélection des awards distinctifs…');
   const awardsOutcome = await callJsonWithRetry(
@@ -989,8 +1159,8 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     () => buildAwardsPrompt(globalDossier, contextHint, scenes),
     {
       llmClient,
-      system: 'Tu es Mike : un pote observateur, drôle et précis. Réponds uniquement en JSON valide.',
-      temperature: 0.8,
+      system: 'Tu es Mike : un stand-upper observateur, très drôle, direct et précis. Chaque award doit faire rire par sa justesse et trancher sans détour. Réponds uniquement en JSON valide.',
+      temperature: 0.95,
       maxTokens: 2500,
       validate: value => {
         if (!value || typeof value !== 'object') throw new Error('Awards JSON invalide : objet attendu');
@@ -1021,8 +1191,8 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
       })), analyticsBrief, contextHint, scenes),
       {
         llmClient,
-        system: 'Tu es Mike, un pote observateur qui raconte ce qui se passe avec humour et des preuves. Réponds uniquement en JSON valide.',
-        temperature: 0.7,
+        system: 'Tu es Mike, stand-upper observateur : punchlines, callbacks et chutes sèches, cash et direct, toujours adossés aux preuves du chat. Zéro langue de bois. Réponds uniquement en JSON valide.',
+        temperature: 0.85,
         maxTokens: 1500,
         validate: value => {
           if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Récit JSON invalide');
@@ -1095,6 +1265,8 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
       tranchesEchouees: mapFailures,
       fusionsEchouees: mergeFailures,
       portraitsEchoues: participantFailures,
+      portraitsRepli: fallbackParticipantNames,
+      syntheseGlobaleRepli: globalFallbackUsed,
       vaguesFusion: wave,
       periode: analytics.dateRange,
       dureeMois: analytics.durationMonths,
@@ -1127,7 +1299,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
       accord_genre: ['unspecified', 'feminine', 'masculine', 'neutral'].includes(normalized.accord_genre)
         ? normalized.accord_genre
         : (source.accord_genre || 'unspecified'),
-      titre: normalizeString(normalized.titre || source.titre || 'Figure du dossier'),
+      titre: normalizeString(normalized.titre || source.titre || ''),
       role: normalizeString(normalized.role || source.role),
       tics_de_langage: ensureArray(normalized.tics_de_langage),
       note_sur_10: validScore ? score : null,
