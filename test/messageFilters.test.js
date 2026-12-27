@@ -28,6 +28,12 @@ test('forwarded and long verse-indexed excerpts are excluded from personal style
   assert.equal(isPersonalStyleMessage({ author: 'Camille', message: 'On se retrouve demain ?', sourceType: 'conversation' }), true);
 });
 
+test('long verse-indexed excerpts with a single reference are excluded from personal style', () => {
+  const chapter = `Jean 7:1-53 LSG ${Array.from({ length: 12 }, (_, i) => `[${i + 1}] Parole du chapitre collée sans être écrite par l'auteur du message.`).join(' ')}`;
+  assert.equal(classifyPastedText(chapter), 'pasted');
+  assert.equal(isPersonalStyleMessage({ author: 'Issa', message: chapter, sourceType: 'pasted' }), false);
+});
+
 test('ordinary long prose without forwarding or verse markers remains personal', () => {
   const prose = 'Je raconte en détail notre trajet, les horaires, les idées pour la semaine et les changements de programme. '.repeat(4);
   assert.equal(classifyPastedText(prose), null);

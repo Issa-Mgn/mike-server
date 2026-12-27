@@ -14,11 +14,13 @@
 const { countTokens } = require('../utils/tokenCounter');
 const {
   computeConversationAnalytics,
+  normalizeText,
+  isNoiseToken,
   buildCompactAnalyticsBrief,
   buildParticipantEvidence
 } = require('../utils/conversationAnalytics');
 const { buildChunks } = require('../utils/chunking');
-const { buildQuoteCorpus, verifyEvidenceList, normalizeForQuote, verifyCitationRecord } = require('../utils/quoteVerifier');
+const { buildQuoteCorpus, verifyQuote, verifyEvidenceList, normalizeForQuote, verifyCitationRecord } = require('../utils/quoteVerifier');
 const { extractConversationScenes } = require('../utils/sceneExtractor');
 const { validateReport } = require('../utils/reportSchema');
 const { isExcludedFromParticipants } = require('../utils/messageFilters');
@@ -227,32 +229,336 @@ function wordsIn(value) {
   return normalizeForQuote(value).split(/\s+/).filter(Boolean).length;
 }
 
-function compactExactExcerpt(sourceText, maxWords) {
-  const words = String(sourceText || '').trim().split(/\s+/).filter(Boolean);
-  let excerpt = words.slice(0, Math.min(words.length, maxWords)).join(' ');
-  if (excerpt.length > 120) {
-    excerpt = excerpt.slice(0, 120);
+function compactExactExcerpt(sourceText, maxChars = 120) {
+  const text = String(sourceText || '').replace(/\s+/g, ' ').trim();
+  if (text.length <= maxChars) return text;
+  let excerpt = text.slice(0, maxChars);
+  const minBoundary = Math.floor(maxChars * 0.55);
+  let boundary = -1;
+  for (const mark of ['. ', '! ', '? ', '; ', ', ']) {
+    const idx = excerpt.lastIndexOf(mark);
+    if (idx >= minBoundary) boundary = Math.max(boundary, idx + (mark === ', ' ? 0 : 1));
+  }
+  if (boundary > 0) {
+    excerpt = excerpt.slice(0, boundary);
+  } else {
     const lastSpace = excerpt.lastIndexOf(' ');
-    if (lastSpace > 24) excerpt = excerpt.slice(0, lastSpace);
+    if (lastSpace > 20) excerpt = excerpt.slice(0, lastSpace);
   }
-  return excerpt.trim();
+  return excerpt.replace(/[\s,;:–—-]+$/g, '').trim();
 }
 
-function stripInlineQuotes(value) {
-  return String(value || '')
-    .replace(/«[^»]*»|“[^”]*”|"[^"]*"/g, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
+function sanitizeInlineQuotes(value, corpus) {
+  let out = String(value || '');
+  if (!/[«»“”"]/.test(out)) return out;
+  const patterns = [/«([^»]+)»/g, /“([^”]+)”/g, /"([^"]+)"/g];
+  for (const re of patterns) {
+    out = out.replace(re, (match, inner) => (corpus && verifyQuote(inner, corpus) ? match : ''));
+  }
+  return out.replace(/\s{2,}/g, ' ').replace(/\s+([.,;:!?])/g, '$1').trim();
 }
 
-function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), parentComment = '') {
+function excerptAround(sourceText, needle) {
+  const text = String(sourceText || '').replace(/\s+/g, ' ').trim();
+  if (text.length <= 120) return text;
+  const normalizedText = normalizeForQuote(text);
+  const normalizedNeedle = normalizeForQuote(needle);
+  if (!normalizedNeedle) return compactExactExcerpt(text, 120);
+  // Repère la position approximative via les mots de l'expression dans le texte original.
+  const needleWords = String(needle || '').split(/\s+/).filter(word => normalizeForQuote(word).length >= 2);
+  let center = -1;
+  const lower = normalizeText(text);
+  for (const word of needleWords.length ? needleWords : [needle]) {
+    const pos = lower.indexOf(normalizeText(String(word)));
+    if (pos >= 0) { center = pos; break; }
+  }
+  if (center < 0 || normalizedText.length < normalizedNeedle.length) return compactExactExcerpt(text, 120);
+  const start = Math.max(0, Math.min(center - 35, text.length - 120));
+  let slice = text.slice(start, start + 120);
+  if (start > 0) {
+    const firstSpace = slice.indexOf(' ');
+    if (firstSpace > 0 && firstSpace < 30) slice = slice.slice(firstSpace + 1);
+  }
+  if (start + 120 < text.length) {
+    const lastSpace = slice.lastIndexOf(' ');
+    if (lastSpace > 60) slice = slice.slice(0, lastSpace);
+  }
+  return slice.replace(/^[\s,;:–—-]+|[\s,;:–—-]+$/g, '').trim();
+}
+
+function parseTicLine(raw) {
+  const text = normalizeString(raw).trim();
+  const firstSep = text.indexOf(' — ');
+  if (firstSep <= 0) return null;
+  const expression = text.slice(0, firstSep).trim().replace(/^[«"“']+|[»"”']+$/g, '').trim();
+  const rest = text.slice(firstSep + 3).trim();
+  const match = rest.match(/^#(\d+)\s*:\s*(.+)$/s);
+  if (!match || !expression) return null;
+  const tail = match[2].trim();
+  const lastSep = tail.lastIndexOf(' — ');
+  const excerptRaw = (lastSep > 0 ? tail.slice(0, lastSep) : tail).trim();
+  const excerpt = excerptRaw.replace(/^[«"“']+|[»"”']+$/g, '').trim();
+  const joke = lastSep > 0 ? tail.slice(lastSep + 3).trim() : '';
+  if (!excerpt) return null;
+  return { expression, id: Number(match[1]), excerpt, joke };
+}
+
+function containsQuoteText(source, submitted) {
+  const haystack = normalizeForQuote(source);
+  const needle = normalizeForQuote(submitted);
+  return Boolean(needle && haystack.includes(needle));
+}
+
+const TIC_LOW_VALUE_TOKENS = new Set([
+  // Verbes et tournures génériques qui ne constituent pas un tic distinctif.
+  'avons', 'avez', 'allez', 'allons', 'fait', 'fais', 'faites', 'font', 'dis', 'dit', 'dire',
+  'vois', 'voir', 'sais', 'sait', 'savez', 'peux', 'pouvez', 'peut', 'veux', 'voulez', 'veut',
+  'prends', 'prenez', 'prend', 'mets', 'mettez', 'met', 'donne', 'donnez', 'viens', 'venez',
+  'vient', 'pars', 'partez', 'part', 'arrive', 'arrivez', 'reste', 'restez', 'passe', 'passez',
+  'regarde', 'regardez', 'ecoute', 'ecoutez', 'attends', 'attendez', 'attend', 'sommes', 'etes',
+  'etait', 'etaient', 'sera', 'serai', 'serait', 'vais', 'vas', 'va', 'faut', 'falloir',
+  'devrait', 'doit', 'doivent', 'peuvent', 'pourrait', 'pouvez', 'faisait', 'faisais', 'avait',
+  'avais', 'avaient', 'aura', 'aurait', 'auront', 'seront', 'serez', 'serais', 'seraient',
+  'allait', 'allaient', 'viennent', 'venu', 'venue', 'venir', 'parle', 'parler', 'repond',
+  'repondre', 'aime', 'aimer', 'vouloir', 'pouvoir', 'rejoins', 'rejoindre', 'seulement',
+  'aujourd', 'hui', 'hier', 'demain', 'matin', 'soir', 'maintenant', 'toujours', 'jamais',
+  'souvent', 'parfois', 'encore', 'deja', 'deux', 'trois',
+  // Noms de thèmes ou d'outils : ce sont des sujets de conversation, pas des tics de langage.
+  'dieu', 'jesus', 'verset', 'versets', 'chapitre', 'chapitres', 'bible', 'eglise', 'priere',
+  'cours', 'devoir', 'devoirs', 'projet', 'projets', 'expose', 'argent', 'somme', 'message',
+  'messages', 'portable', 'telephone', 'tableur', 'document', 'documents', 'pdf', 'franc',
+  'francs', 'prix', 'video', 'videos', 'photo', 'photos', 'groupe', 'classe', 'ecole',
+  'universite', 'prof', 'profs', 'note', 'notes', 'matiere', 'matieres', 'composition',
+  'compositions'
+]);
+
+function participantNameTokens(messagesById) {
+  const names = new Set();
+  for (const message of messagesById?.values() || []) {
+    const first = normalizeText(message?.author || '').split(/[^a-z0-9]+/).filter(Boolean)[0];
+    if (first && first.length >= 3) names.add(first);
+  }
+  return names;
+}
+
+function isAcceptableTicExpression(expression, participantNames = null) {
+  const clean = normalizeString(expression || '').trim();
+  if (clean.length < 3 || clean.length > 48) return false;
+  if (!/\p{L}/u.test(clean)) return false;
+  if (/\d/.test(clean)) return false;
+  const normalized = normalizeText(clean).replace(/[’']/g, ' ');
+  const parts = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  if (!parts.length) return false;
+  if (parts.some(part => participantNames?.has(part))) return false;
+  // Une expression d'un ou deux mots uniquement composée de mots vides, de
+  // verbes banals ou de noms de sujets n'est pas un tic de langage.
+  const allLowValue = parts.every(part => isNoiseToken(part) || TIC_LOW_VALUE_TOKENS.has(part));
+  if (parts.length <= 2 && allLowValue) return false;
+  return true;
+}
+
+function groundParticipantTics(profile, messagesById, pStat = null) {
+  if (!profile || typeof profile !== 'object') return profile;
+  const author = profile.nom;
+  const authorMessages = [...(messagesById?.values() || [])]
+    .filter(message => message?.author === author && !['bot', 'system', 'non_personal'].includes(message.sourceType));
+  const participantNames = participantNameTokens(messagesById);
+  const grounded = [];
+  const seen = new Set();
+  const seenExpressions = new Set();
+  const pushTic = (text, expression) => {
+    const key = normalizeForQuote(text);
+    const exprKey = normalizeText(expression || '').replace(/[^a-z0-9]+/g, ' ').trim();
+    const covered = exprKey && [...seenExpressions].some(seen => ` ${seen} `.includes(` ${exprKey} `));
+    if (!key || seen.has(key) || !exprKey || seenExpressions.has(exprKey) || covered) return;
+    seen.add(key);
+    seenExpressions.add(exprKey);
+    grounded.push(text);
+  };
+
+  for (const raw of ensureArray(profile.tics_de_langage)) {
+    const text = normalizeString(raw).trim();
+    if (!text || grounded.length >= 10) continue;
+    const parsed = parseTicLine(text);
+    if (!parsed) continue;
+    if (!isAcceptableTicExpression(parsed.expression, participantNames)) continue;
+    let source = messagesById?.get(parsed.id);
+    let excerpt = parsed.excerpt;
+    let excerptOk = source && source.author === author && containsQuoteText(source.message, excerpt);
+    if (!excerptOk) {
+      const matches = authorMessages.filter(message => containsQuoteText(message.message, excerpt));
+      if (matches.length === 1) {
+        source = matches[0];
+        excerptOk = true;
+      }
+    }
+    if (!excerptOk || !source) continue;
+    // L'expression doit réellement figurer dans le message cité ET dans l'extrait.
+    if (!containsQuoteText(source.message, parsed.expression) || !containsQuoteText(excerpt, parsed.expression)) continue;
+    if (excerpt.length > 120) {
+      excerpt = excerptAround(excerpt, parsed.expression);
+      if (excerpt.length > 120 || !containsQuoteText(excerpt, parsed.expression)) continue;
+    }
+    const joke = parsed.joke ? ` — ${parsed.joke}` : '';
+    const rebuilt = `${parsed.expression} — #${source.id} : ${excerpt}${joke}`;
+    pushTic(rebuilt, parsed.expression);
+  }
+
+  // Complète avec des expressions réellement répétées et attestées dans les
+  // messages du participant quand le modèle a fourni peu de tics solides.
+  if (grounded.length < 10 && pStat) {
+    const candidates = [
+      ...ensureArray(pStat.repeatedPhrases),
+      ...ensureArray(pStat.signatureExpressions),
+      ...ensureArray(pStat.topExpressions)
+    ];
+    for (const candidate of candidates) {
+      if (grounded.length >= 10) break;
+      const expr = normalizeString(candidate?.expr || '').trim();
+      if (!isAcceptableTicExpression(expr, participantNames)) continue;
+      const id = Number(candidate?.example?.id);
+      const source = Number.isInteger(id) ? messagesById?.get(id) : null;
+      if (!expr || !source || source.author !== author) continue;
+      if (!containsQuoteText(source.message, expr)) continue;
+      const excerpt = excerptAround(source.message, expr);
+      if (!excerpt || !containsQuoteText(excerpt, expr)) continue;
+      const count = Number(candidate.count);
+      const note = Number.isFinite(count) && count >= 2
+        ? `répété ${count} fois dans le chat`
+        : 'expression récurrente du dossier';
+      pushTic(`${expr} — #${source.id} : ${excerpt} — ${note}.`, expr);
+    }
+  }
+
+  profile.tics_de_langage = grounded.slice(0, 10);
+  return profile;
+}
+
+function collectReferencedIds(text) {
+  const ids = [];
+  const matches = String(text || '').matchAll(/#(\d{1,7})\b/g);
+  for (const match of matches) {
+    const id = Number(match[1]);
+    if (Number.isInteger(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+function verifiedCitationForId(id, messagesById) {
+  const record = verifyCitationRecord({ id: Number(id) }, messagesById);
+  return record ? {
+    id: record.id,
+    auteur: record.auteur,
+    timestamp: record.timestamp,
+    citation: record.citation
+  } : null;
+}
+
+/**
+ * Les modèles écrivent souvent les #id dans le texte (description, origine…)
+ * mais oublient le tableau citations/preuves. On relie ces #id vérifiés pour
+ * ne pas perdre la preuve au moment de l'assemblage.
+ */
+function repairGlobalEvidence(dossier, messagesById) {
+  if (!dossier || typeof dossier !== 'object') return dossier;
+  const citationFromText = (text) => {
+    for (const id of collectReferencedIds(text)) {
+      const citation = verifiedCitationForId(id, messagesById);
+      if (citation) return citation;
+    }
+    return null;
+  };
+  const citationsFromText = (text, limit = 2) => collectReferencedIds(text)
+    .map(id => verifiedCitationForId(id, messagesById))
+    .filter(Boolean)
+    .slice(0, limit);
+
+  for (const act of ensureArray(dossier.arc_chronologique)) {
+    if (!ensureArray(act.preuves).length) {
+      const citation = citationFromText(`${act.titre || ''} ${act.description || ''}`);
+      if (citation) act.preuves = [citation];
+    }
+  }
+  for (const theme of ensureArray(dossier.themes_majeurs)) {
+    if (!ensureArray(theme.citations).length) {
+      const citations = citationsFromText(`${theme.theme || ''} ${theme.description || ''}`);
+      if (citations.length) theme.citations = citations;
+    }
+  }
+  for (const pattern of ensureArray(dossier.patterns_transversaux)) {
+    if (!ensureArray(pattern.citations).length) {
+      const citations = citationsFromText(`${pattern.pattern || ''} ${pattern.interpretation || ''}`);
+      if (citations.length) pattern.citations = citations;
+    }
+  }
+  for (const item of ensureArray(dossier.sous_entendus)) {
+    if (!item.indice || (typeof item.indice === 'object' && !Number.isInteger(Number(item.indice.id)))) {
+      const citation = citationFromText(item.observation || '');
+      if (citation) item.indice = citation;
+    }
+  }
+  for (const item of ensureArray(dossier.contradictions)) {
+    if (!ensureArray(item.preuves).length) {
+      const citations = citationsFromText(`${item.qui || ''} ${item.contradiction || ''}`);
+      if (citations.length) item.preuves = citations;
+    }
+  }
+  for (const gag of ensureArray(dossier.running_gags)) {
+    if (!ensureArray(gag.citations).length) {
+      const citations = citationsFromText(`${gag.gag || ''} ${gag.origine || ''} ${gag.evolution || ''}`);
+      if (citations.length) gag.citations = citations;
+    }
+  }
+  for (const fact of ensureArray(dossier.faits_marquants)) {
+    if (!fact.preuve || (typeof fact.preuve === 'string' && !Number.isInteger(Number(fact.preuve)))) {
+      const citation = citationFromText(`${fact.date || ''} ${fact.fait || ''}`);
+      if (citation) fact.preuve = citation;
+    }
+  }
+
+  // Enrichit les preuves clés avec celles déjà vérifiées dans les rubriques.
+  const proofIds = new Set(ensureArray(dossier.preuves_clefs).map(p => Number(p?.id)).filter(Number.isInteger));
+  if (ensureArray(dossier.preuves_clefs).length < 8) {
+    const pool = [
+      ...ensureArray(dossier.preuves_clefs),
+      ...ensureArray(dossier.arc_chronologique).flatMap(act => ensureArray(act.preuves)),
+      ...ensureArray(dossier.themes_majeurs).flatMap(theme => ensureArray(theme.citations)),
+      ...ensureArray(dossier.patterns_transversaux).flatMap(pattern => ensureArray(pattern.citations)),
+      ...ensureArray(dossier.contradictions).flatMap(item => ensureArray(item.preuves)),
+      ...ensureArray(dossier.running_gags).flatMap(gag => ensureArray(gag.citations))
+    ];
+    const enriched = [...ensureArray(dossier.preuves_clefs)];
+    for (const item of pool) {
+      if (enriched.length >= 10) break;
+      const id = Number(item?.id ?? item);
+      if (!Number.isInteger(id) || proofIds.has(id)) continue;
+      const citation = verifiedCitationForId(id, messagesById);
+      if (!citation) continue;
+      proofIds.add(id);
+      enriched.push({ ...citation, moment: '', type: '', pourquoi: '' });
+    }
+    dossier.preuves_clefs = enriched;
+  }
+  return dossier;
+}
+
+function withoutArcPreuves(dossier) {
+  if (!dossier || typeof dossier !== 'object') return dossier;
+  return {
+    ...dossier,
+    arc_chronologique: ensureArray(dossier.arc_chronologique).map(({ preuves, ...act }) => act)
+  };
+}
+
+function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), parentComment = '', corpus = null) {
+  if (!corpus) corpus = buildQuoteCorpus([...messagesById.values()]);
   if (Array.isArray(value)) {
-    return value.map(item => enforceCommentedEvidence(item, messagesById, seenIds, parentComment)).filter(item => item !== null);
+    return value.map(item => enforceCommentedEvidence(item, messagesById, seenIds, parentComment, corpus)).filter(item => item !== null);
   }
-  if (typeof value === 'string') return stripInlineQuotes(value);
+  if (typeof value === 'string') return sanitizeInlineQuotes(value, corpus);
   if (!value || typeof value !== 'object') return value;
 
-  const ownComment = ['pourquoi', 'commentaire', 'interpretation', 'observation', 'description', 'fait', 'contradiction', 'gag', 'origine', 'evolution', 'role', 'gagnant']
+  const ownComment = ['pourquoi', 'commentaire', 'interpretation', 'observation', 'description', 'fait', 'contradiction', 'gag', 'origine', 'evolution', 'role', 'gagnant', 'categorie']
     .map(key => value[key]).filter(item => typeof item === 'string' && item.trim()).join(' ');
   const comment = ownComment || parentComment;
   const evidenceId = Number(value.id);
@@ -265,9 +571,6 @@ function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), pare
     if (!verified || seenIds.has(verified.id)) return null;
     const commentWords = wordsIn(comment);
     if (commentWords < 4) return null;
-    // Le commentaire doit rester plus substantiel que l'extrait, mais on ne
-    // coupe JAMAIS une citation à 1-2 mots (« Tu as », « Bien le ») : si le
-    // commentaire est court, on garde au moins 6 mots (≤ 18) de la preuve.
     const submitted = [value.citation, value.preuve, value.quote]
       .find(candidate => typeof candidate === 'string' && candidate.trim());
     let baseText = verified.citation;
@@ -275,9 +578,8 @@ function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), pare
       baseText = submitted.trim();
     }
     if (wordsIn(baseText) < 4 && wordsIn(verified.citation) >= 4) baseText = verified.citation;
-    const maxWords = Math.max(6, Math.min(18, Math.floor(commentWords / 2)));
-    const excerpt = compactExactExcerpt(baseText, maxWords);
-    if (!excerpt || excerpt.length < 4 || excerpt.length > 120) return null;
+    const excerpt = compactExactExcerpt(baseText);
+    if (!excerpt || excerpt.length < 4 || excerpt.length > 120 || wordsIn(excerpt) < 4) return null;
     const quoteKey = `quote:${normalizeForQuote(excerpt)}`;
     if (seenIds.has(quoteKey)) return null;
     seenIds.add(verified.id);
@@ -297,15 +599,21 @@ function enforceCommentedEvidence(value, messagesById, seenIds = new Set(), pare
 
   const out = {};
   for (const [key, child] of Object.entries(value)) {
-    if (['citations', 'preuves'].includes(key) && Array.isArray(child)) {
+    if (key === 'tics_de_langage' && Array.isArray(child)) {
+      // Un tic est un libellé libre (expression + #id + extrait + vanne) :
+      // on doit préserver son texte, pas effacer l'expression entre guillemets.
+      out[key] = child
+        .map(item => (typeof item === 'string' ? item.trim() : ''))
+        .filter(item => item.length > 0);
+    } else if (['citations', 'preuves'].includes(key) && Array.isArray(child)) {
       const maxForBlock = key === 'preuves' && value.nom ? 3 : 1;
       out[key] = child.slice(0, maxForBlock)
-        .map(item => enforceCommentedEvidence(item, messagesById, seenIds, comment))
+        .map(item => enforceCommentedEvidence(item, messagesById, seenIds, comment, corpus))
         .filter(item => item !== null);
     } else if (key === 'preuves_clefs') {
       continue;
     } else {
-      out[key] = enforceCommentedEvidence(child, messagesById, seenIds, comment);
+      out[key] = enforceCommentedEvidence(child, messagesById, seenIds, comment, corpus);
     }
   }
   return out;
@@ -625,18 +933,19 @@ function dedupeByLabel(items, key) {
 }
 
 function limitGlobalSections(dossier) {
-  dossier.arc_chronologique = ensureArray(dossier.arc_chronologique).slice(0, 3);
-  dossier.themes_majeurs = dedupeByLabel(dossier.themes_majeurs, 'theme').slice(0, 3);
-  dossier.patterns_transversaux = dedupeByLabel(dossier.patterns_transversaux, 'pattern').slice(0, 2);
-  dossier.sous_entendus = ensureArray(dossier.sous_entendus).slice(0, 2);
-  dossier.contradictions = ensureArray(dossier.contradictions).slice(0, 1);
-  dossier.running_gags = dedupeByLabel(dossier.running_gags, 'gag').slice(0, 2);
-  dossier.faits_marquants = ensureArray(dossier.faits_marquants).slice(0, 3);
-  dossier.preuves_clefs = ensureArray(dossier.preuves_clefs).slice(0, 8);
-  for (const theme of dossier.themes_majeurs) theme.citations = ensureArray(theme.citations).slice(0, 1);
-  for (const pattern of dossier.patterns_transversaux) pattern.citations = ensureArray(pattern.citations).slice(0, 1);
-  for (const gag of dossier.running_gags) gag.citations = ensureArray(gag.citations).slice(0, 1);
-  for (const contradiction of dossier.contradictions) contradiction.preuves = ensureArray(contradiction.preuves).slice(0, 1);
+  dossier.arc_chronologique = ensureArray(dossier.arc_chronologique).slice(0, 6);
+  dossier.themes_majeurs = dedupeByLabel(dossier.themes_majeurs, 'theme').slice(0, 5);
+  dossier.patterns_transversaux = dedupeByLabel(dossier.patterns_transversaux, 'pattern').slice(0, 4);
+  dossier.sous_entendus = ensureArray(dossier.sous_entendus).slice(0, 4);
+  dossier.contradictions = ensureArray(dossier.contradictions).slice(0, 3);
+  dossier.running_gags = dedupeByLabel(dossier.running_gags, 'gag').slice(0, 4);
+  dossier.faits_marquants = ensureArray(dossier.faits_marquants).slice(0, 8);
+  dossier.questions_ouvertes = ensureArray(dossier.questions_ouvertes).slice(0, 8);
+  dossier.preuves_clefs = ensureArray(dossier.preuves_clefs).slice(0, 12);
+  for (const theme of dossier.themes_majeurs) theme.citations = ensureArray(theme.citations).slice(0, 2);
+  for (const pattern of dossier.patterns_transversaux) pattern.citations = ensureArray(pattern.citations).slice(0, 2);
+  for (const gag of dossier.running_gags) gag.citations = ensureArray(gag.citations).slice(0, 2);
+  for (const contradiction of dossier.contradictions) contradiction.preuves = ensureArray(contradiction.preuves).slice(0, 2);
   return dossier;
 }
 
@@ -671,9 +980,16 @@ function normalizeParticipantProfile(raw, author, corpus, messages, gender = 'un
   const tics = ensureArray(obj.tics_de_langage).map(t => {
     if (typeof t === 'string') return t;
     if (t && typeof t === 'object') {
-      const citation = t.citation || t.exemple || '';
-      const comment = t.commentaire || t.pourquoi || '';
-      return [citation ? `« ${citation} »` : '', t.frequence ? `(${t.frequence})` : '', comment].filter(Boolean).join(' — ');
+      const expression = normalizeString(t.expression || t.tic || t.libelle || '').trim();
+      const citation = normalizeString(t.citation || t.exemple || t.extrait || '').trim();
+      const comment = normalizeString(t.commentaire || t.pourquoi || t.vanne || '').trim();
+      const freq = t.frequence || t.occurrences;
+      return [
+        expression ? `« ${expression} »` : (citation ? `« ${citation} »` : ''),
+        freq ? `(${freq})` : '',
+        expression && citation ? `#id : ${citation}` : '',
+        comment
+      ].filter(Boolean).join(' — ');
     }
     return normalizeString(t);
   }).filter(Boolean);
@@ -705,18 +1021,18 @@ function normalizeParticipantProfile(raw, author, corpus, messages, gender = 'un
     role: normalizeString(obj.role || ''),
     style_communication: normalizeString(obj.style_communication || ''),
     signature_linguistique: normalizeString(obj.signature_linguistique || ''),
-    tics_de_langage: tics.slice(0, 3),
-    ratio_initiateur_repondeur: '',
+    tics_de_langage: tics.slice(0, 10),
+    ratio_initiateur_repondeur: normalizeString(obj.ratio_initiateur_repondeur || ''),
     moment_revelateur: normalizeString(obj.moment_revelateur || ''),
     evolution: normalizeString(obj.evolution || ''),
     sous_texte: normalizeString(obj.sous_texte || ''),
-    forces: ensureArray(obj.forces).map(normalizeString).filter(Boolean),
-    angles_morts: ensureArray(obj.angles_morts).map(normalizeString).filter(Boolean),
+    forces: ensureArray(obj.forces).map(normalizeString).filter(Boolean).slice(0, 4),
+    angles_morts: ensureArray(obj.angles_morts).map(normalizeString).filter(Boolean).slice(0, 3),
     relations: ensureArray(obj.relations).map(r => (typeof r === 'object' && r ? {
       avec: normalizeString(r.avec || r.nom),
       dynamique: normalizeString(r.dynamique || r.description)
-    } : { avec: '', dynamique: normalizeString(r) })),
-    prediction_avis_groupe: '',
+    } : { avec: '', dynamique: normalizeString(r) })).slice(0, 8),
+    prediction_avis_groupe: normalizeString(obj.prediction_avis_groupe || ''),
     preuves: verified,
     note_sur_10: note,
     justification_note: normalizeString(obj.justification_note || '')
@@ -742,24 +1058,29 @@ function normalizeAwards(raw, messagesById) {
       auteur: source.author,
       timestamp: source.timestamp
     };
-  }).filter(a => a && a.categorie && a.gagnant).slice(0, 4);
+  }).filter(a => a && a.categorie && a.gagnant).slice(0, 20);
 }
 
 function normalizeNarrative(raw, globalDossier) {
   const obj = (raw && typeof raw === 'object') ? raw : {};
-  const noQuotes = value => normalizeString(value).replace(/[«“"]([^»”"]+)[»”"]/g, '').trim();
   return {
-    verdict_global: noQuotes(obj.verdict_global || globalDossier.verdict_global || ''),
-    dynamiques_cachees: noQuotes(obj.dynamiques_cachees || ''),
-    verdict_final: noQuotes(obj.verdict_final || '')
+    verdict_global: normalizeString(obj.verdict_global || globalDossier.verdict_global || ''),
+    dynamiques_cachees: normalizeString(obj.dynamiques_cachees || ''),
+    verdict_final: normalizeString(obj.verdict_final || '')
   };
 }
 
 function buildFallbackNarrative(globalDossier) {
+  const acts = ensureArray(globalDossier?.arc_chronologique)
+    .map(act => [act.periode || act.dates, act.titre, act.description].filter(Boolean).join(' — '))
+    .filter(Boolean);
+  const dynamics = acts.length
+    ? acts.join('\n\n')
+    : ensureArray(globalDossier?.themes_majeurs).map(theme => `${theme.theme} : ${theme.description}`).filter(Boolean).join('\n\n');
   return {
-    verdict_global: globalDossier.verdict_global || 'Une conversation riche en rebondissements, lue du début à la fin.',
-    dynamiques_cachees: '',
-    verdict_final: globalDossier.verdict_global || 'Le dossier est complet.'
+    verdict_global: globalDossier?.verdict_global || 'Une conversation riche en rebondissements, lue du début à la fin.',
+    dynamiques_cachees: dynamics,
+    verdict_final: globalDossier?.verdict_global || 'Le dossier est complet.'
   };
 }
 
@@ -805,8 +1126,8 @@ function supplementAwards(awards) {
     const win = String(gagnant || '').trim();
     if (!cat || !win) return;
     const award = {
-      categorie: cat.slice(0, 90),
-      gagnant: win.slice(0, 180),
+      categorie: compactExactExcerpt(cat, 90),
+      gagnant: compactExactExcerpt(win, 180),
       preuve: String(item?.preuve || '').trim().slice(0, 120),
       auteur: String(item?.auteur || ''),
       timestamp: String(item?.timestamp || '')
@@ -824,8 +1145,28 @@ function supplementAwards(awards) {
   for (const a of awards || []) add(a.categorie, a.gagnant, a);
 
   /* Do not pad the report with repeated or weak awards. */
-  return out.slice(0, 4);
+  return out.slice(0, 20);
 
+}
+
+function buildAwardCandidateEvidence(messages, analytics, excludedIds = new Set(), perParticipant = 7) {
+  const out = [];
+  const seenTexts = new Set();
+  for (const pStat of Object.values(analytics.participants || {})) {
+    const pool = buildParticipantEvidence(messages, pStat.author, 28)
+      .filter(item => item && Number.isInteger(Number(item.id)) && !excludedIds.has(Number(item.id)) && item.message);
+    if (!pool.length) continue;
+    const take = Math.min(perParticipant, pool.length);
+    for (let i = 0; i < take; i++) {
+      const idx = take === 1 ? 0 : Math.round(i * (pool.length - 1) / (take - 1));
+      const item = pool[idx];
+      const key = normalizeForQuote(item.message).slice(0, 90);
+      if (!key || seenTexts.has(key)) continue;
+      seenTexts.add(key);
+      out.push({ id: Number(item.id), auteur: pStat.author, timestamp: item.timestamp, citation: item.message });
+    }
+  }
+  return out;
 }
 
 function dedupeQuotes(list) {
@@ -913,20 +1254,24 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     const prompt = buildMapPrompt(chunk, analyticsBrief);
     let dossier = null;
     let lastError = null;
-    for (let attempt = 0; attempt < 2 && !dossier; attempt++) {
+    for (let attempt = 0; attempt < 3 && !dossier; attempt++) {
       try {
+        let attemptPrompt = prompt;
+        if (attempt > 0 && lastError) {
+          attemptPrompt += `\n\n[RAPPEL — ta réponse précédente était invalide (${lastError.message}). Réponds uniquement par un objet JSON complet et valide, sans texte autour, avec tous les champs demandés sous forme de tableaux JSON.]`;
+        }
         const raw = await llmClient.chat(
           'Tu es un analyste conversationnel rigoureux. Tu réponds uniquement en JSON valide, sans markdown.',
-          prompt,
-          { jsonMode: true, temperature: attempt === 0 ? 0.25 : 0.35, maxTokens: 2400, maxWaitMs: 45_000, maxRounds: 30 }
+          attemptPrompt,
+          { jsonMode: true, temperature: attempt === 0 ? 0.25 : 0.35, maxTokens: 2800, maxWaitMs: 45_000, maxRounds: 30 }
         );
         dossier = bindMapEvidence(normalizeDossier(validateMapResult(parseJsonLoose(raw))), chunk, messagesById);
         dossier.periode = dossier.periode || `${chunk.startTimestamp} → ${chunk.endTimestamp}`;
       } catch (error) {
         lastError = error;
         if (isFatalProviderError(error)) throw error;
-        console.warn(`   ⚠️ Tranche ${idx + 1}/${chunks.length} : tentative ${attempt + 1}/2 échouée — ${error.message}`);
-        if (attempt < 1) await sleep(250);
+        console.warn(`   ⚠️ Tranche ${idx + 1}/${chunks.length} : tentative ${attempt + 1}/3 échouée — ${error.message}`);
+        if (attempt < 2) await sleep(400 * (attempt + 1));
       }
     }
 
@@ -1009,13 +1354,17 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
           llmClient,
           system: 'Tu es Mike, stand-upper et enquêteur-analyste d’une conversation complète : très drôle, direct, cash et mordant sur les comportements, mais toujours factuel. Réponds uniquement en JSON valide, sans markdown.',
           temperature: mode.tight ? 0.4 : 0.45,
-          maxTokens: mode.tight ? 3000 : 3400,
+          maxTokens: mode.tight ? 3800 : 4800,
           validate: validateGlobalResult,
           chatOptions: { maxWaitMs: mode.waitMs }
         },
         mode.attempts
       );
-      globalDossier = capEvidenceReuse(bindEvidence(normalizeGlobalDossier(rawGlobal), messagesById));
+      globalDossier = repairGlobalEvidence(
+        bindEvidence(normalizeGlobalDossier(rawGlobal), messagesById),
+        messagesById
+      );
+      globalDossier = capEvidenceReuse(withoutArcPreuves(globalDossier));
       if (globalDossier.arc_chronologique?.length || globalDossier.themes_majeurs?.length || globalDossier.patterns_transversaux?.length) {
         globalFallbackUsed = false;
         break;
@@ -1030,10 +1379,10 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   if (!globalDossier) {
     console.warn(`⚠️ Synthèse globale en repli structuré${lastGlobalError ? ` (${lastGlobalError.message})` : ''}`);
     globalFallbackUsed = true;
-    globalDossier = buildFallbackGlobalDossier(currentDossiers, analytics);
+    globalDossier = repairGlobalEvidence(buildFallbackGlobalDossier(currentDossiers, analytics), messagesById);
   }
 
-  globalDossier = limitGlobalSections(capEvidenceReuse(globalDossier));
+  globalDossier = limitGlobalSections(capEvidenceReuse(withoutArcPreuves(globalDossier)));
   if (!globalDossier.verdict_global) {
     globalDossier.verdict_global = buildCoverageAwareVerdicts(globalDossier, analytics, {
       mapFailures,
@@ -1065,7 +1414,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   const otherRoles = globalDossier.roles || {};
   const failedParticipantIndexes = [];
 
-  const buildParticipantRequest = (pStat, { tight = false, maxQuotes = 50 } = {}) => {
+  const buildParticipantRequest = (pStat, { tight = false, maxQuotes = 42 } = {}) => {
     const quotes = buildParticipantEvidence(messages, pStat.author, maxQuotes);
     const gender = genderFor(pStat.author);
     return {
@@ -1076,7 +1425,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
         llmClient,
         system: 'Tu es "Mike", stand-upper et analyste rigoureux de conversations WhatsApp : TRÈS DRÔLE, DIRECT, cash, punchlines nettes, roast affectueux, faits vérifiés. Pas de langue de bois. Réponds uniquement en JSON valide, sans markdown.',
         temperature: tight ? 0.6 : 0.75,
-        maxTokens: tight ? 2000 : 2400,
+        maxTokens: tight ? 2600 : 3800,
         validate: value => {
           // Validation volontairement souple : un portrait avec une note
           // manquante reste mille fois plus utile qu'un fallback statistique.
@@ -1098,7 +1447,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   };
 
   await runPool(participantStatsList, concurrency, async (pStat, idx) => {
-    const request = buildParticipantRequest(pStat, { tight: false, maxQuotes: 50 });
+    const request = buildParticipantRequest(pStat, { tight: false, maxQuotes: 42 });
     let profile = null;
     try {
       const parsed = await callJsonWithRetry(
@@ -1107,7 +1456,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
         request.options,
         2
       );
-      profile = normalizeParticipantProfile(parsed, pStat.author, corpus, messages, request.gender);
+      profile = groundParticipantTics(normalizeParticipantProfile(parsed, pStat.author, corpus, messages, request.gender), messagesById, pStat);
     } catch (error) {
       if (isFatalProviderError(error)) throw error;
       console.warn(`⚠️ Portrait de ${pStat.author} échoué : ${error.message} — nouvelle tentative après les autres`);
@@ -1138,7 +1487,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
           { ...request.options, temperature: 0.4, chatOptions: { maxWaitMs: 180_000 } },
           2
         );
-        participantProfiles[idx] = normalizeParticipantProfile(parsed, pStat.author, corpus, messages, request.gender);
+        participantProfiles[idx] = groundParticipantTics(normalizeParticipantProfile(parsed, pStat.author, corpus, messages, request.gender), messagesById, pStat);
         participantFailures = Math.max(0, participantFailures - 1);
         failedParticipantIndexes.splice(failedParticipantIndexes.indexOf(idx), 1);
         console.log(`   ✅ Portrait de ${pStat.author} récupéré en repli compact`);
@@ -1154,14 +1503,19 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
 
   // ── 7. Awards, puis récit et verdict dans des appels distincts ────────────
   report('report', 87, 'Sélection des awards distinctifs…');
+  const usedParticipantProofIds = new Set(
+    participantProfiles.flatMap(profile => ensureArray(profile?.preuves).map(proof => Number(proof?.id)))
+      .filter(Number.isInteger)
+  );
+  const awardCandidates = buildAwardCandidateEvidence(messages, analytics, usedParticipantProofIds, 7);
   const awardsOutcome = await callJsonWithRetry(
     'Awards',
-    () => buildAwardsPrompt(globalDossier, contextHint, scenes),
+    () => buildAwardsPrompt(globalDossier, contextHint, scenes, awardCandidates),
     {
       llmClient,
       system: 'Tu es Mike : un stand-upper observateur, très drôle, direct et précis. Chaque award doit faire rire par sa justesse et trancher sans détour. Réponds uniquement en JSON valide.',
       temperature: 0.95,
-      maxTokens: 2500,
+      maxTokens: 3400,
       validate: value => {
         if (!value || typeof value !== 'object') throw new Error('Awards JSON invalide : objet attendu');
         if (!Array.isArray(value)) value.awards = coerceArray(value.awards ?? value);
@@ -1193,7 +1547,7 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
         llmClient,
         system: 'Tu es Mike, stand-upper observateur : punchlines, callbacks et chutes sèches, cash et direct, toujours adossés aux preuves du chat. Zéro langue de bois. Réponds uniquement en JSON valide.',
         temperature: 0.85,
-        maxTokens: 1500,
+        maxTokens: 3600,
         validate: value => {
           if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Récit JSON invalide');
           for (const field of ['verdict_global', 'dynamiques_cachees', 'verdict_final']) {
@@ -1215,20 +1569,34 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
   // Garantir qu'aucun participant des stats ne manque
   let finalParticipants = participantStatsList.map((pStat, idx) => {
     const profile = participantProfiles[idx] || buildParticipantFallback(pStat, globalDossier, genderFor(pStat.author));
+    const ratioBase = `${pStat.initiatedPct}% des reprises de bloc (${pStat.initiated} blocs), réponse médiane ${pStat.medianResponseMin ?? '?'} min`;
+    const ratioFromProfile = normalizeString(profile.ratio_initiateur_repondeur || '').trim();
+    const ratioHasRealStats = ratioFromProfile &&
+      (!Number.isFinite(Number(pStat.initiatedPct)) || ratioFromProfile.includes(String(pStat.initiatedPct))) &&
+      (pStat.medianResponseMin === null || pStat.medianResponseMin === undefined || ratioFromProfile.includes(String(pStat.medianResponseMin)));
+    const ratioText = ratioFromProfile
+      ? (ratioHasRealStats ? ratioFromProfile : `${ratioBase} — ${ratioFromProfile}`)
+      : ratioBase;
     return {
       ...profile,
       nom: pStat.author,
       accord_genre: genderFor(pStat.author),
-      tics_de_langage: ensureArray(profile.tics_de_langage).filter(Boolean).slice(0, 3),
+      tics_de_langage: ensureArray(profile.tics_de_langage).map(normalizeString).filter(Boolean).slice(0, 10),
       preuves: ensureArray(profile.preuves).slice(0, 3),
-      ratio_initiateur_repondeur:
-        `${pStat.initiatedPct}% des reprises de bloc (${pStat.initiated} blocs), réponse médiane ${pStat.medianResponseMin ?? '?'} min`,
+      ratio_initiateur_repondeur: ratioText,
       note_sur_10: Number.isFinite(profile.note_sur_10) ? profile.note_sur_10 : null
     };
   });
 
   let awards = supplementAwards(awardsResult);
-  const cappedSections = capEvidenceReuse({ globalDossier, participants: finalParticipants, awards });
+  // Les preuves d'actes ne sont pas exposées dans le rapport final : on les
+  // retire avant le plafonnement global pour qu'elles ne consomment pas un
+  // identifiant de citation unique au détriment des thèmes et patterns.
+  const cappedSections = capEvidenceReuse({
+    globalDossier: withoutArcPreuves(globalDossier),
+    participants: finalParticipants,
+    awards
+  });
   globalDossier = cappedSections.globalDossier;
   finalParticipants = cappedSections.participants;
   awards = cappedSections.awards;
@@ -1292,6 +1660,8 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
     const normalized = cleaned && typeof cleaned === 'object' ? cleaned : {};
     const score = normalized.note_sur_10 ?? source.note_sur_10;
     const validScore = score === null || (typeof score === 'number' && Number.isFinite(score) && score >= 1 && score <= 10);
+    const cleanedTics = ensureArray(normalized.tics_de_langage).map(normalizeString).filter(Boolean);
+    const fallbackTics = ensureArray(source.tics_de_langage).map(normalizeString).filter(Boolean);
     return {
       ...source,
       ...normalized,
@@ -1301,7 +1671,9 @@ async function runAnalysisPipeline({ messages, stats, llmClient, context = null,
         : (source.accord_genre || 'unspecified'),
       titre: normalizeString(normalized.titre || source.titre || ''),
       role: normalizeString(normalized.role || source.role),
-      tics_de_langage: ensureArray(normalized.tics_de_langage),
+      tics_de_langage: cleanedTics.length ? cleanedTics : fallbackTics,
+      prediction_avis_groupe: normalizeString(normalized.prediction_avis_groupe ?? source.prediction_avis_groupe),
+      ratio_initiateur_repondeur: normalizeString(normalized.ratio_initiateur_repondeur ?? source.ratio_initiateur_repondeur),
       note_sur_10: validScore ? score : null,
       justification_note: normalizeString(normalized.justification_note ?? source.justification_note),
       preuves: ensureArray(normalized.preuves ?? source.preuves)
@@ -1330,5 +1702,7 @@ module.exports = {
   buildFallbackGlobalDossier,
   buildParticipantFallback,
   buildCoverageAwareVerdicts,
-  enforceCommentedEvidence
+  enforceCommentedEvidence,
+  groundParticipantTics,
+  repairGlobalEvidence
 };

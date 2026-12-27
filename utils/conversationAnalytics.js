@@ -7,7 +7,7 @@
 const EMOJI_REGEX = /\p{Extended_Pictographic}/gu;
 const LINK_REGEX = /https?:\/\/|www\./i;
 const MEDIA_PLACEHOLDER_REGEX = /^\[média\]$/i;
-const MEDIA_REGEX = /<Médias omis>|<Media omitted>|\.jpg|\.jpeg|\.png|\.mp4|\.webp|\.pdf/i;
+const MEDIA_REGEX = /<Médias omis>|<Media omitted>|<[^>]{0,80}(?:omis|omise|omitted|média|media|vocal|audio|sticker)[^>]{0,40}>|\.jpg|\.jpeg|\.png|\.mp4|\.webp|\.pdf/i;
 const VOCAL_REGEX = /🎤|vocal|message vocal|\baudio\b/gi;
 const LAUGH_REGEX = /(h+a+|h+e+|hehe|hihi|lol|mdr+|ptdr+|lmao|😂|🤣|💀)/gi;
 const QUESTION_REGEX = /\?|\b(pourquoi|comment|quand|où|qui|qu'est|qu'est-ce|est-ce|combien)\b/i;
@@ -234,6 +234,7 @@ function computeConversationAnalytics(messages) {
         hours: new Map(),
         texts: [],
         tokensList: [],
+        shortPhrases: new Map(),
         initiated: 0,
         sessionStarts: 0,
         restarts6h: 0,
@@ -279,6 +280,22 @@ function computeConversationAnalytics(messages) {
       allTexts.push(text);
       p.texts.push(text);
       p.tokensList.push({ tokens: words, index, timestamp: msg.timestamp, text });
+      // Phrases courtes répétées mot pour mot (salutations, interjections,
+      // running gags) : matière première fiable pour les tics de langage.
+      const phraseKey = normalizeText(text).replace(/[^a-z0-9'’\s]/g, ' ').replace(/\s+/g, ' ').trim();
+      const phraseTokens = phraseKey.split(' ').filter(Boolean);
+      if (phraseKey.length >= 2 && phraseKey.length <= 80 && phraseTokens.length <= 8 &&
+        !phraseTokens.every(token => isNoiseToken(token))) {
+        const entry = p.shortPhrases.get(phraseKey);
+        if (entry) entry.count++;
+        else p.shortPhrases.set(phraseKey, {
+          expr: phraseKey,
+          count: 1,
+          original: text.trim(),
+          id: msg.id ?? index + 1,
+          timestamp: msg.timestamp
+        });
+      }
       if (words.length >= 12 && text.length <= 400) {
         longMessages.push({ index, author, timestamp: msg.timestamp, words: words.length, text: text.slice(0, 240) });
       }
@@ -526,6 +543,19 @@ function computeConversationAnalytics(messages) {
     const burstLengths = p.runs;
     const avgResponseMin = validResponses.length ? round(avg(validResponses) / 60, 1) : null;
     const medResponseMin = validResponses.length ? round(median(validResponses) / 60, 1) : null;
+    const repeatedPhrases = [...p.shortPhrases.values()]
+      .filter(entry => entry.count >= 2 && !authorNameTokens.has(entry.expr))
+      .sort((a, b) => (b.count * Math.min(b.expr.length, 24)) - (a.count * Math.min(a.expr.length, 24)))
+      .slice(0, 16)
+      .map(entry => ({
+        expr: entry.expr,
+        count: entry.count,
+        example: {
+          id: entry.id,
+          timestamp: entry.timestamp,
+          citation: entry.original.slice(0, 160)
+        }
+      }));
 
     participants[author] = {
       author,
@@ -566,6 +596,7 @@ function computeConversationAnalytics(messages) {
       avgBurst: burstLengths.length ? round(avg(burstLengths), 1) : 0,
       lastWords: p.lastWords,
       lexicons: p.lexicons,
+      repeatedPhrases,
       topExpressions: topExpressionsList,
       signatureExpressions: signatures
     };

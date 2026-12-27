@@ -235,7 +235,7 @@ Limites : 6 moments max, 8 citations_cles max, 5 tics max, 4 sous_entendus max, 
 
 function buildGlobalSynthesisPrompt(dossiers, contextHint = '', monthlyCoverage = '', scenes = [], options = {}) {
   const compact = dossiers.map((d, i) => ({ dossier: i + 1, ...compactDossier(d, { maxMoments: 5, maxQuotes: 6, maxResume: 200 }) }));
-  const payload = fitObjectToBudget(compact, options.tight ? 1300 : 2200);
+  const payload = fitObjectToBudget(compact, options.tight ? 1500 : 3000);
   const contextBlock = contextHint ? `\nCONTEXTE :\n${contextHint}\n` : '';
   const compactedScenes = compactScenes(scenes, {
     maxScenes: options.tight ? 3 : 5,
@@ -254,7 +254,7 @@ ${JSON.stringify(payload)}
 SCÈNES SÉLECTIONNÉES SUR TOUTE LA CHRONOLOGIE (IDs globaux, auteur et date) :
 ${JSON.stringify(compactedScenes)}
 
-MISSION : produire une synthèse courte, concrète, spécifique et déjà savoureuse où chaque rubrique apporte une information différente.
+MISSION : produire une synthèse riche, concrète, spécifique et déjà savoureuse où chaque rubrique apporte une information différente (plusieurs actes, plusieurs thèmes et plusieurs patterns quand la conversation les justifie).
 ${ANTI_GENERIC_RULES}
 ${COMEDY_RULES_SHORT}
 ${DIRECT_RULES_SHORT}
@@ -290,7 +290,21 @@ RÉPONDS UNIQUEMENT EN JSON VALIDE, compact :
   "preuves_clefs": [{"id": 123, "auteur": "...", "timestamp": "...", "citation": "texte EXACT", "moment": "début|milieu|fin", "type": "...", "pourquoi": "en quoi ça compte"}]
 }
 Contrat global partagé : ${reportShapeForPrompt('global')}
-Limites : 3 actes, 3 thèmes réellement distincts, 2 patterns, 2 sous-entendus, 1 contradiction et 2 running gags. Omet une rubrique si elle répète une autre ou manque de preuve. Les citations sont des IDs ; le code récupère le texte exact. Si tu cites du texte entre guillemets, il doit être exact et ≤ 120 caractères, accompagné d'un commentaire substantiel.`;
+Limites indicatives (vise le haut de ces fourchettes pour un rapport riche) : 5-6 actes, 5 thèmes distincts, 4 patterns, 4 sous-entendus, 3 contradictions, 4 running gags, 8 faits marquants et 10 preuves clés. Omet seulement une rubrique qui manque vraiment de preuve. Les citations sont des IDs ; le code récupère le texte exact. Si tu cites du texte entre guillemets, il doit être exact et ≤ 120 caractères, accompagné d'un commentaire substantiel.`;
+}
+
+function formatExpressionCandidates(items, limit = 8) {
+  return ensureCandidateArray(items).slice(0, limit).map(item => {
+    const example = item?.example;
+    const ex = example && Number.isInteger(Number(example.id))
+      ? ` (ex. #${example.id} : « ${truncate(example.citation || '', 85)} »)`
+      : '';
+    return `« ${item.expr} »×${item.count}${ex}`;
+  }).join(' ; ');
+}
+
+function ensureCandidateArray(value) {
+  return Array.isArray(value) ? value.filter(item => item && item.expr) : [];
 }
 
 function compactParticipantStats(p) {
@@ -313,8 +327,9 @@ function compactParticipantStats(p) {
     messagesNocturnes: `${p.nightMessages} (${p.nightPct}%)`,
     picActivite: p.peakHour,
     emojisFavoris: p.emojis.map(e => `${e.emoji}×${e.count}`).join(' '),
-    expressionsRecurrentes: p.topExpressions.slice(0, 8).map(e => `«${e.expr}»×${e.count}`).join(', '),
-    signaturesLinguistiques: p.signatureExpressions.slice(0, 6).map(e => `«${e.expr}»×${e.count}`).join(', '),
+    phrasesRemarquables: formatExpressionCandidates(p.repeatedPhrases, 8),
+    expressionsRecurrentes: formatExpressionCandidates(p.topExpressions, 8),
+    signaturesLinguistiques: formatExpressionCandidates(p.signatureExpressions, 6),
     lexiques: p.lexicons
   };
 }
@@ -379,32 +394,33 @@ ${scoreRule}
 - Reste mordant sur les comportements et les tics, jamais méchant sur la santé, le physique, l'apparence, l'âge, l'argent, la religion, la famille ou la sexualité.
 - Fais une lecture de la relation et des comportements observables, pas une liste de statistiques déguisée en personnalité. Relie les preuves du début, du milieu et de la fin et explique pourquoi elles comptent.
 - Quand plusieurs interprétations sont possibles, nomme l'ambiguïté et propose l'autre lecture plausible au lieu de prétendre lire dans les pensées.
-- Aucune citation inventée ; si tu cites entre guillemets, le texte doit être présent dans les messages/dossier fournis.
+- Aucune citation inventée ; si tu cites entre guillemets, le texte doit être présent dans les messages/dossier fournis. Les citations exactes entre guillemets sont bienvenues dans les champs de texte (moment_revelateur, evolution, sous_texte, role) : le code conserve celles qui sont vérifiées.
 - Les preuves doivent être des messages ou extraits signifiants (≥ 4 mots, ≤ 120 caractères) : pas de « ok », « mdr », « Tu as » ou fragment coupé. Choisis des messages qui montrent vraiment quelque chose.
-- Pour tics_de_langage : uniquement des expressions réelles et remarquables (pas d'onomatopées, pas de prénoms, pas de « d'accord / ok / oui / non / merci »). Donne-les sous la forme « expression — #id : extrait exact » ou simplement l'expression ; moins de 3 vaut mieux que du remplissage.
+- Pour tics_de_langage : uniquement des expressions de LANGAGE réelles et remarquables (interjection, formule, tournure, salut, running gag verbal, tic de ponctuation/emoji signature) — jamais un nom thématique ni un chiffre (« dieu », « verset », « jésus », « cours », « devoir », « projet », « argent », « message », « 9000 »), jamais un prénom du groupe, jamais « d'accord / ok / oui / non / merci / svp » ni un mot isolé banal ou une onomatopée isolée (« inh », « ahi », « unh », « mdr », « ptdr », « lol »). Appuie-toi en priorité sur phrasesRemarquables puis signaturesLinguistiques (qui fournissent #id + exemple), ou sur un tic répété visible dans les messages. Donne 8 à 10 tics quand le matériau le permet, OBLIGATOIREMENT au format « expression — #id : extrait exact — vanne courte » où l'extrait contient mot pour mot l'expression et vient réellement du message #id de cette personne. Si tu ne peux pas citer un extrait exact contenant l'expression, n'inclus pas ce tic.
+- remplis TOUS les champs, y compris ratio_initiateur_repondeur et prediction_avis_groupe (jamais de chaîne vide sauf preuve réellement insuffisante).
 
 RÉPONDS UNIQUEMENT EN JSON VALIDE, sans markdown :
 {
   "nom": "${participant.author}",
   "accord_genre": "${gender}",
   "titre": "surnom-calembour ou vanne cash en 2-5 mots, spécifique à ce chat",
-  "role": "1 phrase drôle et directe sur son rôle concret observé, sans chiffre",
-  "style_communication": "1 phrase drôle et qualitative, sans reprendre rythme, horaires ou compteurs",
-  "signature_linguistique": "expression signature ou vide",
-  "tics_de_langage": ["jusqu'à 3 expressions réelles"],
-  "ratio_initiateur_repondeur": "",
-  "moment_revelateur": "un moment précis avec #id, citation exacte et chute drôle",
-  "evolution": "1 phrase drôle sur un changement net avec dates/#id, ou preuves insuffisantes",
-  "sous_texte": "1 phrase drôle mais prudente avec #id, ou preuves insuffisantes",
-  "forces": ["au plus 1 observation distincte avec #id, formulée avec humour"],
-  "angles_morts": ["au plus 1 observation distincte avec #id, vannes douces bienvenues"],
-  "relations": [{"avec": "NOM EXACT", "dynamique": "1 phrase précise et drôle qui n'est pas déjà dans le dossier global"}],
-  "prediction_avis_groupe": "",
+  "role": "2-3 phrases drôles et directes sur son rôle concret observé, avec #id et une citation exacte si utile",
+  "style_communication": "2 phrases drôles et qualitatives sur sa façon d'écrire, sans reprendre rythme, horaires ou compteurs",
+  "signature_linguistique": "expression signature réelle ou vide",
+  "tics_de_langage": ["8-10 expressions réelles au format « expression — #id : extrait exact — vanne courte »"],
+  "ratio_initiateur_repondeur": "reprends les chiffres exacts de reprisesDeBloc et tempsDeReponse fournis + commentaire drôle",
+  "moment_revelateur": "un moment précis en 3-4 phrases avec #id, citation exacte et chute drôle",
+  "evolution": "2-3 phrases drôles sur un changement net avec dates/#id, ou preuves insuffisantes",
+  "sous_texte": "2 phrases drôles mais prudentes avec #id, ou preuves insuffisantes",
+  "forces": ["2-4 observations distinctes avec #id, formulées avec humour"],
+  "angles_morts": ["1-3 observations distinctes avec #id, vannes douces bienvenues"],
+  "relations": [{"avec": "NOM EXACT", "dynamique": "1-2 phrases précises et drôles qui n'est pas déjà dans le dossier global"}],
+  "prediction_avis_groupe": "ce que les autres pensent VRAIMENT de cette personne, façon roast, 2-3 phrases appuyées sur des faits du chat",
   "preuves": [{"citation": "texte EXACT", "timestamp": "...", "pourquoi": "..."}],
   "note_sur_10": ${scoreExample},
-  "justification_note": "note différenciée, drôle, motivée par un comportement observé et une preuve #id"
+  "justification_note": "2-3 phrases drôles, note différenciée, motivée par un comportement observé et une preuve #id"
 }
-3 preuves max. N'utilise pas de preuve déjà employée dans une autre rubrique du dossier global. Contrat participant partagé : ${reportShapeForPrompt('participant')}`;
+3 preuves max. Contrat participant partagé : ${reportShapeForPrompt('participant')}`;
 }
 
 function compactParticipantForReport(p) {
@@ -415,34 +431,39 @@ function compactParticipantForReport(p) {
     style_communication: p.style_communication,
     evolution: p.evolution,
     sous_texte: p.sous_texte,
-    tics_de_langage: (p.tics_de_langage || []).slice(0, 4),
+    tics_de_langage: (p.tics_de_langage || []).slice(0, 10),
     moment_revelateur: p.moment_revelateur,
     note_sur_10: p.note_sur_10,
     justification_note: p.justification_note
   };
 }
 
-function buildAwardsPrompt(globalDossier, contextHint = '', scenes = []) {
-  const dossier = fitObjectToBudget(globalDossier, 1600);
+function buildAwardsPrompt(globalDossier, contextHint = '', scenes = [], candidateEvidence = []) {
+  const dossier = fitObjectToBudget(globalDossier, 1500);
   const contextBlock = contextHint ? `\nCONTEXTE :\n${contextHint}\n` : '';
-  const compactedScenes = compactScenes(scenes, { maxScenes: 4, maxMessages: 7, maxText: 130 });
-  return `Tu es "Mike", stand-upper et analyste comédien. Génère les AWARDS les plus drôles et distinctifs d'une conversation WhatsApp entière à partir du dossier global. Tu dois faire rire le groupe : catégories absurdes mais justes, commentaires qui claquent.
+  const compactedScenes = compactScenes(scenes, { maxScenes: 5, maxMessages: 7, maxText: 130 });
+  const candidates = (Array.isArray(candidateEvidence) ? candidateEvidence : [])
+    .map(c => ({ id: c.id, auteur: c.auteur, timestamp: c.timestamp, citation: truncate(c.citation || '', 150) }));
+  return `Tu es "Mike", stand-upper et analyste comédien. Génère le PALMARÈS le plus drôle, riche et distinctif d'une conversation WhatsApp entière à partir du dossier global et des messages candidats. Tu dois faire rire le groupe : catégories absurdes mais justes, commentaires qui claquent.
 ${contextBlock}
 DOSSIER GLOBAL :
 ${JSON.stringify(dossier)}
 
+MESSAGES CANDIDATS POUR LES PREUVES (#id, auteur, date, citation exacte) :
+${JSON.stringify(candidates)}
+
 SCÈNES DISPONIBLES (#id, auteur, date et messages consécutifs) :
 ${JSON.stringify(compactedScenes)}
 
-MISSION : proposer 4 awards créatifs (moins seulement si les preuves manquent vraiment), tous différents entre eux et des thèmes déjà présents.
+MISSION : proposer 15 à 20 awards créatifs (vise 20 dès que le matériau le permet ; moins seulement si le dossier manque vraiment de matière), tous différents entre eux et des thèmes déjà présents.
 ${ANTI_GENERIC_RULES}
 ${COMEDY_RULES}
 ${DIRECT_RULES}
 RÈGLES :
-- Chaque award doit s'appuyer sur une preuve par ID déjà disponible dans le dossier.
+- Chaque award doit s'appuyer sur une preuve par ID déjà disponible dans le dossier, les messages candidats ou les scènes.
 - Chaque preuve_id ne peut servir qu'une fois dans les awards. N'étiquette pas deux fois le même pattern.
-- N'invente aucune citation.
-- "gagnant" = nom exact du participant + vanne courte, cash et spécifique (setup → twist) ; "preuve_id" = id entier existant dans le dossier. Le code récupère le texte, l'auteur et la date exacts. Aucun calcul statistique.
+- N'invente aucune citation, aucun id, aucune date.
+- "gagnant" = prénom/nom exact du participant + vanne courte, cash et spécifique (setup → twist) ; "preuve_id" = id entier existant. Le code récupère le texte, l'auteur et la date exacts. Aucun calcul statistique.
 - "categorie" = titre d'award inventif, cash et mémorable, compréhensible seulement grâce au dossier (ex. « Prix de la relance fantôme »). Interdit : « Prix du meilleur participant », « Award de l'humour », catégories vagues.
 - L'humour doit viser le comportement observable, jamais la santé, le physique, l'apparence, l'âge, l'argent, la religion, la famille ou la sexualité. Pas d'award générique : si aucun fait précis ne mérite un award, renvoie {"awards": []}.
 - Réponds de façon compacte : pas de texte autour.
@@ -456,11 +477,11 @@ RÉPONDS UNIQUEMENT EN JSON VALIDE. Contrat awards partagé : ${reportShapeForPr
 }
 
 function buildNarrativePrompt(globalDossier, participantsSummary, analyticsDigest, contextHint = '', scenes = []) {
-  const dossier = fitObjectToBudget(globalDossier, 1700);
-  const summary = fitObjectToBudget(participantsSummary, 650);
-  const digest = fitTextToTokens(analyticsDigest, 1000);
+  const dossier = fitObjectToBudget(globalDossier, 2200);
+  const summary = fitObjectToBudget(participantsSummary, 700);
+  const digest = fitTextToTokens(analyticsDigest, 900);
   const contextBlock = contextHint ? `\nCONTEXTE :\n${contextHint}\n` : '';
-  const compactedScenes = compactScenes(scenes, { maxScenes: 4, maxMessages: 7, maxText: 130 });
+  const compactedScenes = compactScenes(scenes, { maxScenes: 6, maxMessages: 8, maxText: 140 });
   return `Tu es "Mike", stand-upper et analyste comédien de conversations WhatsApp — style dossier d'enquête + roast entre potes. Tu es VRAIMENT drôle : punchlines, callbacks, images absurdes, chutes sèches.
 ${contextBlock}
 STATISTIQUES (100 % des messages) :
@@ -481,20 +502,20 @@ ${ANTI_GENERIC_RULES}
 ${COMEDY_RULES}
 ${DIRECT_RULES}
 RÈGLES ABSOLUES :
-- "dynamiques_cachees" : 1 à 3 phrases maximum, très drôles et spécifiques, avec un fait précis + #id et une vanne par phrase. Ce doit être une observation nouvelle absente du verdict global. Si aucune observation nouvelle n'est justifiée, renvoie une chaîne vide.
-- "verdict_global" : deux phrases maximum ; une vanne d'abord, puis un verdict cash qui dit qui porte le groupe, ce qui coince et ce qui a changé si les preuves le montrent, avec un fait concret ou un #id. Pas de « il semble que », pas de compliment de politesse. Sinon dis ce qui manque avec autodérision.
-- "verdict_final" : une seule phrase, punchline de stand-up liée à une scène ou preuve précise : setup court, twist inattendu, chute sèche et directe. Pas un résumé, pas une morale, pas de « et c'est ainsi ».
-- Chaque affirmation doit venir du dossier ou des scènes ; n'invente aucune citation ni date.
-- N'inclus aucun chiffre statistique ni comparaison numérique ; ceux-ci sont affichés depuis les calculs du code.
+- "dynamiques_cachees" : 450 mots minimum (vise 500-600 mots), en 3 actes clairement séparés par des sauts de ligne et des titres « ACTE 1 — DÉBUT », « ACTE 2 — MILIEU », « ACTE 3 — FIN », façon série Netflix : relie les périodes, les tics récurrents, les contradictions, les silences, les running gags et l'évolution de la relation. Chaque acte contient des faits datés, des #id, des punchlines et au moins 2 citations EXACTES entre guillemets « … » choisies dans des périodes différentes (au moins 6 citations exactes au total). Le texte doit rester fluide et drôle, pas une liste.
+- "verdict_global" : 3-4 phrases drôles, cash et concrètes sur l'arc COMPLET (début → milieu → fin) : une vanne d'abord, puis un verdict cash qui dit qui porte le groupe, ce qui coince et ce qui a changé, avec un fait concret ou un #id. Pas de « il semble que », pas de compliment de politesse.
+- "verdict_final" : 2-3 phrases, punchline de stand-up mémorable qui renvoie à un running gag ou à une scène précise : setup court, twist inattendu, chute sèche et directe. Pas un résumé, pas une morale, pas de « et c'est ainsi ».
+- Chaque affirmation doit venir du dossier ou des scènes ; n'invente aucune citation ni date. Les rares citations entre guillemets doivent être copiées littéralement d'un message fourni (le code supprime celles qui ne sont pas vérifiées).
+- N'inclus aucun chiffre statistique ni comparaison numérique inventé ; ceux-ci sont affichés depuis les calculs du code.
 - Tutoie. Le ton est celui d'un pote comédien, très drôle et tranchant avec précision. Chaque vanne part d'un fait précis, sa preuve, puis sa chute. Signale les interprétations. Jamais d'attaque sur la santé, le physique, l'apparence, l'âge, l'argent, la religion, la famille ou la sexualité.
-- Supprime toute phrase qui pourrait convenir à n'importe quel groupe. Ne remplis pas pour faire du volume.
+- Supprime toute phrase qui pourrait convenir à n'importe quel groupe. Ne remplis pas pour faire du volume, mais un rapport riche et détaillé est attendu.
 - Emojis avec parcimonie (1 max toutes les 2 lignes).
 
 RÉPONDS UNIQUEMENT EN JSON VALIDE :
 {
-  "verdict_global": "deux phrases max, drôles, cash et concrètes, sans reprendre les titres des thèmes",
-  "dynamiques_cachees": "une observation nouvelle, précise et drôle ou une chaîne vide",
-  "verdict_final": "une punchline finale mémorable avec chute nette"
+  "verdict_global": "3-4 phrases max, drôles, cash et concrètes",
+  "dynamiques_cachees": "450+ mots en 3 actes (DÉBUT / MILIEU / FIN), avec au moins 6 citations exactes de périodes différentes",
+  "verdict_final": "2-3 phrases : punchline finale mémorable avec chute nette"
 }
 Contrat récit partagé avec le rapport : ${reportShapeForPrompt('narrative')}`;
 }

@@ -33,10 +33,10 @@ function verifyQuote(quote, corpus) {
   if (!normalized) return false;
   if (corpus.includes(normalized)) return true;
 
-  // Gérer les citations avec ellipses ("début… fin")
+  // Gérer les citations avec ellipses ("début… fin" ou "début…" tronqué)
   if (/…|\.\.\./.test(cleaned)) {
     const parts = cleaned.split(/…|\.\.\./).map(p => normalizeForQuote(p)).filter(p => p.length >= 3);
-    if (parts.length >= 2) {
+    if (parts.length >= 2 || (parts.length === 1 && parts[0].length >= 6)) {
       let cursor = 0;
       let allFound = true;
       for (const part of parts) {
